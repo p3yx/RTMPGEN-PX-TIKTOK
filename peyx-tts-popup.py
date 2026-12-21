@@ -2152,7 +2152,8 @@ class RtmpMenu(tk.Toplevel):
         self.cfg = dict(RTMP_DEFAULT_CFG)
         self.cookie_files = []
         self.games = []            # [(gid, name), ...] dari internet (menu.fetch_games)
-        self.game_choices = []     # [(gid, label), ...] untuk dropdown
+        self.game_choices = []     # [(gid, label), ...] seluruh pilihan dropdown
+        self.game_visible = []     # [(gid, label), ...] yang sedang tampil (hasil saringan)
         self._games_loading = False
         self.loading = True
         self._closing = False
@@ -2211,19 +2212,33 @@ class RtmpMenu(tk.Toplevel):
         self.topic_box.grid(row=2, column=1, sticky="ew", pady=2)
         self.topic_box.bind("<<ComboboxSelected>>", self._on_topic)
 
-        lbl(3, "Game")
+        lbl(3, "Cari game")
+        self.game_search_var = tk.StringVar()
+        self.game_search_entry = ttk.Entry(body, textvariable=self.game_search_var)
+        self.game_search_entry.grid(row=3, column=1, sticky="ew", pady=2)
+        self.game_search_entry.bind("<KeyRelease>", lambda _e: self._on_game_search())
+        self.game_search_entry.bind("<Return>", lambda _e: self._pick_first_game())
+        search_side = tk.Frame(body, bg=CARD)
+        search_side.grid(row=3, column=2, sticky="w", padx=(6, 0), pady=2)
+        self.game_search_hint = tk.StringVar(value="")
+        tk.Label(search_side, textvariable=self.game_search_hint, bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8)).pack(side="left")
+        ttk.Button(search_side, text="\u00d7", style="Small.TButton",
+                   command=self._clear_game_search).pack(side="left", padx=(4, 0))
+
+        lbl(4, "Game")
         self.game_var = tk.StringVar()
         self.game_box = ttk.Combobox(body, state="readonly",
                                      textvariable=self.game_var, values=[])
-        self.game_box.grid(row=3, column=1, sticky="ew", pady=2)
+        self.game_box.grid(row=4, column=1, sticky="ew", pady=2)
         self.game_box.bind("<<ComboboxSelected>>", self._on_game)
         self.game_reload_btn = ttk.Button(
             body, text="\u21bb Muat game", style="Small.TButton",
             command=lambda: self._load_games(force=True))
-        self.game_reload_btn.grid(row=3, column=2, sticky="w", padx=(6, 0), pady=2)
+        self.game_reload_btn.grid(row=4, column=2, sticky="w", padx=(6, 0), pady=2)
 
         flags = tk.Frame(body, bg=CARD)
-        flags.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 2))
+        flags.grid(row=5, column=0, columnspan=3, sticky="w", pady=(4, 2))
         self.replay_var = tk.BooleanVar(value=False)
         self.close_var = tk.BooleanVar(value=True)
         self.mature_var = tk.BooleanVar(value=False)
@@ -2236,24 +2251,24 @@ class RtmpMenu(tk.Toplevel):
                             command=lambda k=key, v=var: self._save_flag(k, v.get())
                             ).pack(side="left", padx=(0, 12))
 
-        lbl(5, "Cookies")
+        lbl(6, "Cookies")
         self.cookie_var = tk.StringVar()
         self.cookie_box = ttk.Combobox(body, state="readonly",
                                        textvariable=self.cookie_var, values=[])
-        self.cookie_box.grid(row=5, column=1, sticky="ew", pady=2)
+        self.cookie_box.grid(row=6, column=1, sticky="ew", pady=2)
         self.cookie_box.bind("<<ComboboxSelected>>", self._on_cookie)
         self.cookie_status_var = tk.StringVar(value="")
         self.cookie_status_label = tk.Label(
             body, textvariable=self.cookie_status_var, bg=CARD, fg=MUTED,
             font=("Segoe UI", 8), anchor="w", justify="left")
-        self.cookie_status_label.grid(row=6, column=1, columnspan=2, sticky="w")
+        self.cookie_status_label.grid(row=7, column=1, columnspan=2, sticky="w")
 
-        lbl(7, "Cookie baru")
+        lbl(8, "Cookie baru")
         self.cookie_text_var = tk.StringVar()
         self.cookie_entry = ttk.Entry(body, textvariable=self.cookie_text_var)
-        self.cookie_entry.grid(row=7, column=1, sticky="ew", pady=2)
+        self.cookie_entry.grid(row=8, column=1, sticky="ew", pady=2)
         cbtns = tk.Frame(body, bg=CARD)
-        cbtns.grid(row=7, column=2, sticky="w", padx=(6, 0), pady=2)
+        cbtns.grid(row=8, column=2, sticky="w", padx=(6, 0), pady=2)
         ttk.Button(cbtns, text="Paste", style="Small.TButton",
                    command=self._paste_cookie).pack(side="left")
         ttk.Button(cbtns, text="Simpan", style="Small.TButton",
@@ -2262,13 +2277,13 @@ class RtmpMenu(tk.Toplevel):
                                     command=self._login_tiktok)
         self.login_btn.pack(side="left", padx=(4, 0))
 
-        lbl(8, "Output")
+        lbl(9, "Output")
         self.output_var = tk.StringVar()
         out_entry = ttk.Entry(body, textvariable=self.output_var)
-        out_entry.grid(row=8, column=1, sticky="ew", pady=2)
+        out_entry.grid(row=9, column=1, sticky="ew", pady=2)
         out_entry.bind("<Return>", lambda _e: self._save_output())
         ttk.Button(body, text="Simpan", style="Small.TButton",
-                   command=self._save_output).grid(row=8, column=2, padx=(6, 0), pady=2)
+                   command=self._save_output).grid(row=9, column=2, padx=(6, 0), pady=2)
 
         acts = tk.Frame(frm, bg=BG)
         acts.pack(fill="x", pady=(2, 4))
@@ -2466,18 +2481,79 @@ class RtmpMenu(tk.Toplevel):
         if current_gid not in seen:
             choices.insert(1, (current_gid, f"ID {current_gid} (sekarang)"))
         self.game_choices = choices
-        self.game_box["values"] = tuple(label for _gid, label in choices)
-        idx = next((i for i, (gid, _l) in enumerate(choices) if gid == current_gid), 0)
+        self._apply_game_filter(current_gid)
+
+    def _apply_game_filter(self, current_gid=None):
+        """Terapkan teks Cari game ke dropdown: tampilkan hanya yang cocok.
+
+        Pencocokan per kata (semua kata harus ada di nama label, termasuk
+        potongan id seperti '173'). Pilihan tersimpan tidak berubah hanya
+        karena menyaring; yang berubah hanya isi daftar yang tampil.
+        """
+        if current_gid is None:
+            current_gid = str(self.cfg.get("game_tag", "0") or "0")
+        current_gid = str(current_gid)
+        query = ""
+        try:
+            query = self.game_search_var.get().strip().lower()
+        except Exception:
+            query = ""
+        if query:
+            tokens = query.split()
+            visible = [(gid, label) for gid, label in self.game_choices
+                       if all(tok in label.lower() for tok in tokens)]
+        else:
+            visible = list(self.game_choices)
+        self.game_visible = visible
+        self.game_box["values"] = tuple(label for _gid, label in visible)
+        try:
+            self.game_search_hint.set(f"{len(visible)} cocok" if query else "")
+        except Exception:
+            pass
+        if not visible:
+            self.game_var.set(f"Tidak ada game cocok: {query}")
+            return
+        idx = next((i for i, (gid, _l) in enumerate(visible) if gid == current_gid), None)
+        if idx is None:
+            # Game terpilih tidak ikut tersaring: tampilkan namanya apa adanya.
+            full_label = next((label for gid, label in self.game_choices
+                               if gid == current_gid), visible[0][1])
+            self.game_var.set(full_label)
+            return
         self.game_box.current(idx)
-        self.game_var.set(choices[idx][1])
+        self.game_var.set(visible[idx][1])
+
+    def _on_game_search(self, _event=None):
+        """Saring dropdown Game setiap ketikan di kotak Cari game."""
+        if self.loading:
+            return
+        self._apply_game_filter()
+
+    def _clear_game_search(self):
+        """Kosongkan pencarian dan tampilkan seluruh daftar game lagi."""
+        self.game_search_var.set("")
+        self._apply_game_filter()
+        try:
+            self.game_search_entry.focus_set()
+        except Exception:
+            pass
+
+    def _pick_first_game(self):
+        """Enter di kotak Cari game: pilih hasil pertama yang sedang tampil."""
+        if self.loading or not self.game_visible:
+            return
+        self.game_box.current(0)
+        self.game_var.set(self.game_visible[0][1])
+        self._on_game()
 
     def _on_game(self, _event=None):
         if self.loading:
             return
         idx = self.game_box.current()
-        if not (0 <= idx < len(self.game_choices)):
+        visible = self.game_visible or self.game_choices
+        if not (0 <= idx < len(visible)):
             return
-        gid, label = self.game_choices[idx]
+        gid, label = visible[idx]
         if gid == "0":
             what = "Game = Tanpa game (0)"
         else:

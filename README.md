@@ -17,7 +17,8 @@ tidak perlu STB.
   ditangkap otomatis lewat CDP dan disimpan ke `rtmp-pc\cookies.txt`. Tidak perlu
   mencari/menempel cookie secara manual (kolom paste cookie tetap ada sebagai cadangan).
 - **⚙ Menu RTMP** — semua pengaturan generator dalam satu jendela: judul, region,
-  topik, dropdown game TikTok (1500 game), replay/close-room/age-restricted,
+  topik, dropdown game TikTok (1500 game, dengan kotak **Cari game** untuk menyaring
+  berdasarkan nama/potongan id — Enter memilih hasil pertama), replay/close-room/age-restricted,
   file cookies + status login, nama output, tes koneksi, generate/end, reset.
 - **Pembaca komentar LIVE** — komentar/gift/follow/join tampil real time berwarna per
   kategori, dibacakan dengan Edge TTS; komentar yang sudah dibaca tidak diulang
