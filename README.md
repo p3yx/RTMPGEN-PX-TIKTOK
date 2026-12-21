@@ -1,0 +1,121 @@
+# RTMPGEN PX TIKTOK
+
+**TOOLS LIVE** — aplikasi Windows untuk live TikTok: generator RTMP lokal di PC,
+pembaca komentar LIVE dengan suara AI (Edge TTS), login TikTok langsung dari aplikasi,
+dan konfigurasi Server AI 9router langsung di aplikasi. Semua setup RTMP berjalan di PC,
+tidak perlu STB.
+
+## Fitur
+
+- **▶ Buat RTMP** — generate stream key TikTok baru di PC (`generate_rtmp.py`, tanpa GUI,
+  murni Python standard library) lalu salin URL lengkap ke clipboard: tempel di
+  OBS → Settings → Stream → Server, Stream Key dikosongkan.
+- **■ End Live** — unpublish RTMP secara rapi (ffmpeg 2 detik), tutup room lewat API,
+  arsipkan `last_stream.json` lama, kosongkan clipboard.
+- **Login TikTok** — tombol login membuka browser Edge/Chrome ke halaman login TikTok
+  dengan profil khusus. Setelah login berhasil (termasuk 2FA bila diminta), cookies
+  ditangkap otomatis lewat CDP dan disimpan ke `rtmp-pc\cookies.txt`. Tidak perlu
+  mencari/menempel cookie secara manual (kolom paste cookie tetap ada sebagai cadangan).
+- **⚙ Menu RTMP** — semua pengaturan generator dalam satu jendela: judul, region,
+  topik, dropdown game TikTok (1500 game), replay/close-room/age-restricted,
+  file cookies + status login, nama output, tes koneksi, generate/end, reset.
+- **Pembaca komentar LIVE** — komentar/gift/follow/join tampil real time berwarna per
+  kategori, dibacakan dengan Edge TTS; komentar yang sudah dibaca tidak diulang
+  (dedupe per user+teks), ada sapaan penonton, auto-jawab AI, dan terjemahan otomatis.
+- **Server AI (9router)** — field URL + API key + model langsung di aplikasi.
+  Jawaban AI dan terjemahan memakai endpoint ini (default yang dipakai:
+  `http://192.168.0.157:20128/v1` ke 9router di STB).
+
+## Cara pasang (pakai langsung, tanpa build)
+
+1. Unduh `RTMPGEN PX TIKTOK.exe` dari halaman **Releases** repo ini
+   (atau build sendiri, lihat bagian di bawah).
+2. Prasyarat di PC:
+   - Windows 10/11.
+   - `ffmpeg` dan `ffplay` di PATH, misalnya: `winget install Gyan.FFmpeg`
+   - Browser **Chrome atau Edge** (dipakai untuk jendela login TikTok).
+   - **OBS Studio** untuk menayangkan live.
+3. Jalankan EXE. Folder data `rtmp-pc` dibuat di samping EXE saat pertama tersimpan
+   (atau arahkan dengan env `PEYX_RTMP_DIR`; folder `D:\tools\tts\rtmp-pc` dipakai
+   otomatis bila ada).
+4. Klik **Login TikTok** (baris RTMP di jendela utama, atau di Menu RTMP bagian
+   Cookies). Di jendela browser yang terbuka, login ke akun TikTok sampai selesai.
+   Aplikasi mendeteksi session login, memvalidasi cookies ke server TikTok, lalu
+   menyimpannya ke `rtmp-pc\cookies.txt`. Status Cookies di Menu RTMP berubah menjadi
+   `OK (... char, session=ya)`. Menutup browser = batal; cookies lama tidak diubah.
+5. Buka **⚙ Menu RTMP**, atur judul live, region, topik, dan game. Semua perubahan
+   langsung tersimpan ke `rtmp-pc\config.json`.
+6. Tekan **▶ Buat RTMP**. URL lengkap (server + stream key) otomatis tersalin ke
+   clipboard. Di OBS: Settings → Stream → Server = tempel URL tersebut, Stream Key
+   **kosongkan**, lalu Start Streaming. Bila live ditolak karena key kedaluwarsa,
+   tekan Buat RTMP lagi untuk key baru.
+7. (Opsional) Server AI: isi **URL** dan **Key** pada baris “SERVER AI (9router STB)”
+   di kartu kontrol, pilih model di dropdown **Agent**, klik **Simpan AI**, lalu
+   **Tes** untuk memastikan endpoint menjawab. Tersimpan ke `rtmp-pc\ai_server.json`
+   dan langsung berlaku tanpa restart.
+8. Isi username TikTok → **▶ Mulai Pantau LIVE** untuk membacakan komentar.
+9. Selesai live: Stop Streaming di OBS, lalu **■ End Live** di aplikasi.
+
+## Cara pasang dari source (developer)
+
+Prasyarat: Python 3.11+ (teruji di 3.15), `ffmpeg`/`ffplay` di PATH, Chrome/Edge.
+
+```powershell
+git clone https://github.com/p3yx/RTMPGEN-PX-TIKTOK.git
+cd RTMPGEN-PX-TIKTOK
+py -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+python peyx-tts-popup.py
+```
+
+### Build EXE sendiri
+
+```powershell
+build.bat
+```
+
+Hasilnya di `dist\RTMPGEN PX TIKTOK.exe` (inti build-nya perintah PyInstaller di
+`build.bat`). Salin EXE ke folder mana pun; data runtime (`rtmp-pc`) dibuat di
+samping EXE.
+
+## Konfigurasi
+
+| File / env | Isi |
+| --- | --- |
+| `rtmp-pc\config.json` | title, region (`id`, `us`, … atau kosong = Auto), replay, close_room, mature, topic, game_tag, cookies, output. Contoh: `rtmp-pc.example\config.json` |
+| `rtmp-pc\cookies.txt` | cookies TikTok (string `nama=nilai; …`), diisi otomatis oleh tombol **Login TikTok** atau paste manual |
+| `rtmp-pc\ai_server.json` | baseURL, apiKey, model Server AI 9router |
+| `rtmp-pc\last_stream.json` | hasil generate terakhir (streamKey + URL lengkap) — dibuat oleh aplikasi |
+| `PEYX_AI_BASE`, `STB_API_KEY`, `PEYX_AI_MODEL` | override Server AI dari environment (prioritas di bawah `ai_server.json`) |
+| `PEYX_RTMP_DIR` | paksa lokasi folder `rtmp-pc` |
+
+Prioritas Server AI saat aplikasi dibuka: `ai_server.json` > env > config OpenCode
+(provider `stb9r`).
+
+## Struktur project
+
+| File | Fungsi |
+| --- | --- |
+| `peyx-tts-popup.py` | aplikasi utama (GUI, antrean TTS, RTMP PC, Menu RTMP, Login TikTok, Server AI) |
+| `tiktok-comment-tts.py` | inti TTS: persona, sapaan, antrean suara, pembersihan teks |
+| `generate_rtmp.py` | generator RTMP headless (tanpa dependensi pihak ketiga): create room, end room, renew cookies |
+| `build.bat` | build EXE satu file dengan PyInstaller |
+| `rtmp-pc.example\config.json` | contoh konfigurasi generator |
+| `.env.example` | contoh variabel environment AI |
+
+## Keamanan
+
+Jangan pernah commit file berikut (sudah masuk `.gitignore`):
+
+- `rtmp-pc\cookies.txt` — kredensial sesi TikTok
+- `rtmp-pc\ai_server.json` — API key Server AI
+- `rtmp-pc\last_stream.json` / `old-last_stream.json.*` — stream key TikTok
+- token GitHub atau secret lain dalam bentuk apa pun
+
+## Catatan
+
+- EXE satu file butuh beberapa detik saat pertama dibuka (ekstrak ke folder temp).
+- Batas tunggu login di browser 10 menit; login dua faktor (2FA/kode) diselesaikan
+  di jendela browser seperti biasa.
+- OBS adalah aplikasi terpisah; aplikasi ini hanya menyiapkan URL RTMP-nya.

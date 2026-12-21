@@ -1,0 +1,7 @@
+edge-tts==7.4.2
+TikTokLive==7.0.1
+Unidecode==1.4.0
+yt-dlp==2026.12.12
+websockets==17.4
+# Build EXE saja (tidak dibutuhkan untuk menjalankan dari source):
+PyInstaller==6.22.3

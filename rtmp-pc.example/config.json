@@ -1,0 +1,11 @@
+{
+  "title": "Live dari PC",
+  "region": "id",
+  "replay": false,
+  "close_room": true,
+  "mature": false,
+  "topic": "gaming",
+  "game_tag": "0",
+  "cookies": "cookies.txt",
+  "output": "last_stream.json"
+}

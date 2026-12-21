@@ -1,0 +1,2640 @@
+"""RTMPGEN PX TIKTOK - popup pembaca komentar LIVE TikTok (Edge TTS), real time.
+
+Versi jendela dari tiktok-comment-tts.py:
+- Komentar penonton tampil real time di panel chat (berwarna per jenis event)
+- Kalimat yang diucapkan tampil di panel log suara
+- Suara dibacakan lewat Edge TTS + ffplay
+
+Butuh: edge-tts, TikTokLive, ffplay di PATH.
+Build EXE: lihat README-popup.md.
+"""
+import asyncio
+import base64
+import importlib.util
+import json
+import logging
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+import types
+import urllib.parse
+import urllib.request
+from tkinter import messagebox, scrolledtext, ttk
+
+from TikTokLive import TikTokLiveClient
+from TikTokLive.events import (
+    CommentEvent, ConnectEvent, DisconnectEvent,
+    FollowEvent, GiftEvent, JoinEvent, LikeEvent, RoomUserSeqEvent, ShareEvent,
+    WebsocketResponseEvent,
+)
+
+CORE_NAME = "tiktok-comment-tts.py"
+
+
+def resource_path(name):
+    """Cari file di folder script (dev) atau folder ekstraksi (EXE onefile)."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+CORE_PATH = resource_path(CORE_NAME)
+APP_TITLE = "RTMPGEN PX TIKTOK - TOOLS LIVE"
+SPEAK_INBOX = r"D:\tools\tts\speak-inbox"
+RTMP_GEN_NAME = "generate_rtmp.py"        # generator RTMP lokal di PC (bundled di EXE)
+RTMP_PC_DIR_NAME = "rtmp-pc"              # folder config/cookies/output RTMP di PC
+
+# Default & pilihan menu sama persis dengan menu.py (dulu di STB, kini di PC).
+RTMP_DEFAULT_CFG = {
+    "title": "Live dari PC",
+    "region": "id",             # "" = Auto
+    "replay": False,
+    "close_room": True,
+    "mature": False,
+    "topic": "chat_interview",
+    "game_tag": "0",
+    "cookies": "cookies.txt",
+    "output": "last_stream.json",
+}
+RTMP_REGIONS = ["", "id", "us", "sg", "tw", "th", "vn", "ph", "my", "jp", "kr"]
+RTMP_TOPICS = ["chat_interview", "gaming", "music", "dance", "beauty",
+               "fashion", "food", "sports", "travel", "education"]
+
+
+def _rtmp_pc_candidates():
+    """Kandidat folder rtmp-pc: env, di samping script/EXE, lalu D:\\tools\\tts."""
+    cands = []
+    env = os.environ.get("PEYX_RTMP_DIR")
+    if env:
+        cands.append(env)
+    if getattr(sys, "frozen", False):
+        base = os.path.dirname(os.path.abspath(sys.executable))
+    else:
+        base = os.path.dirname(os.path.abspath(__file__))
+    cands.append(os.path.join(base, RTMP_PC_DIR_NAME))
+    cands.append(os.path.join(r"D:\tools\tts", RTMP_PC_DIR_NAME))
+    out = []
+    for cand in cands:
+        norm = os.path.normpath(cand)
+        if norm not in out:
+            out.append(norm)
+    return out
+
+
+_RTMP_PC_DIR = None
+
+
+def rtmp_pc_dir():
+    """Folder RTMP PC yang dipakai (yang pertama berisi cookies/config)."""
+    global _RTMP_PC_DIR
+    if _RTMP_PC_DIR:
+        return _RTMP_PC_DIR
+    cands = _rtmp_pc_candidates()
+    for cand in cands:
+        if (os.path.isfile(os.path.join(cand, "cookies.txt"))
+                or os.path.isfile(os.path.join(cand, "config.json"))):
+            _RTMP_PC_DIR = cand
+            return cand
+    _RTMP_PC_DIR = cands[0]
+    return _RTMP_PC_DIR
+
+
+def rtmp_cfg_path():
+    return os.path.join(rtmp_pc_dir(), "config.json")
+
+
+def rtmp_file(name):
+    """Path aman satu file di folder rtmp-pc (nama saja, tanpa subfolder)."""
+    return os.path.join(rtmp_pc_dir(), os.path.basename(str(name)))
+
+BG = "#0e1116"
+FG = "#e8e8ee"
+MUTED = "#8a90a0"
+ACCENT = "#fe2c55"
+CYAN = "#25f4ee"
+CARD = "#161a22"
+PANEL = "#0b0e14"
+BORDER = "#262c3a"
+FIELD = "#1b2029"
+TEXT_FONT = ("Segoe UI", 9)
+MONO_FONT = ("Consolas", 9)
+
+CHAT_TAGS = {
+    "comment": FG,
+    "question": "#ffd166",
+    "host": "#ffb347",
+    "gift": "#ffd166",
+    "follow": CYAN,
+    "join": MUTED,
+    "share": "#b48cff",
+    "like": "#ff7aa8",
+    "system": MUTED,
+    "error": "#ff6b6b",
+}
+LOG_TAGS = {"say": "#7ee787", "info": MUTED, "error": "#ff6b6b"}
+
+
+def load_core():
+    spec = importlib.util.spec_from_file_location("tts_core", CORE_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+core = load_core()
+
+
+def load_rtmpgen():
+    """Muat generate_rtmp.py lokal (stdlib murni) sebagai modul `rtmpgen`."""
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "peyx_rtmpgen", resource_path(RTMP_GEN_NAME))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+rtmpgen = load_rtmpgen()
+
+TIKTOK_LOGIN_URL = "https://www.tiktok.com/login"
+LOGIN_TIMEOUT_SEC = 600          # batas tunggu login di browser (dapat dipersingkat saat tes)
+
+
+def _find_chromium_browser():
+    """Cari Edge/Chrome untuk jendela login TikTok (CDP). None kalau tidak ada."""
+    local = os.environ.get("LOCALAPPDATA", "")
+    candidates = [shutil.which("msedge"), shutil.which("chrome"),
+                  shutil.which("chromium")]
+    candidates += [
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        os.path.join(local, r"Google\Chrome\Application\chrome.exe") if local else "",
+        os.path.join(local, r"Microsoft\Edge\Application\msedge.exe") if local else "",
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def _free_local_port():
+    import socket
+    sock = socket.socket()
+    try:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+    finally:
+        sock.close()
+
+
+def _kill_login_browser(port):
+    """Matikan browser login berdasarkan port debuggingnya.
+
+    Proses launcher Chrome sering keluar lebih dulu (browser aslinya proses
+    anak), jadi Popen.poll()/terminate() saja tidak cukup.
+    """
+    if not port:
+        return
+    try:
+        ps = ("Get-CimInstance Win32_Process | "
+              f"Where-Object {{ $_.CommandLine -like '*--remote-debugging-port={int(port)}*' }} | "
+              "ForEach-Object { $_.ProcessId }")
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                             capture_output=True, text=True, timeout=20,
+                             **_hidden_kwargs())
+        for token in (out.stdout or "").split():
+            if token.strip().isdigit():
+                subprocess.run(["taskkill", "/PID", token.strip(), "/F"],
+                               capture_output=True, timeout=15, **_hidden_kwargs())
+    except Exception:
+        pass
+
+
+def ai_config_path():
+    """File konfigurasi Server AI lokal (folder rtmp-pc di PC)."""
+    return os.path.join(rtmp_pc_dir(), "ai_server.json")
+
+
+def load_ai_file():
+    """Baca ai_server.json; {} kalau belum ada/rusak."""
+    try:
+        with open(ai_config_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_ai_file(base, key, model):
+    """Simpan Server AI ke ai_server.json di folder rtmp-pc."""
+    os.makedirs(rtmp_pc_dir(), exist_ok=True)
+    data = {"baseURL": (base or "").strip(), "apiKey": (key or "").strip(),
+            "model": (model or "").strip() or "combo"}
+    with open(ai_config_path(), "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+    return data
+
+
+def load_ai_settings():
+    """Endpoint AI dari env, ai_server.json lokal, atau config OpenCode (stb9r).
+
+    Urutan: ai_server.json (diisi dari aplikasi) > env PEYX_AI_* / STB_API_KEY
+    > opencode.jsonc. Mengembalikan (base, key, model_default, daftar dropdown).
+    """
+    file_cfg = load_ai_file()
+    base = file_cfg.get("baseURL") or os.environ.get("PEYX_AI_BASE")
+    key = file_cfg.get("apiKey") or os.environ.get("STB_API_KEY")
+    if key and isinstance(key, str) and key.startswith("{env:") and key.endswith("}"):
+        key = os.environ.get(key[5:-1])
+    model = (file_cfg.get("model")
+             or os.environ.get("PEYX_AI_MODEL") or "combo")
+    available = []
+    try:
+        cfg_path = os.path.join(os.path.expanduser("~"), ".config", "opencode", "opencode.jsonc")
+        raw = open(cfg_path, encoding="utf-8").read()
+        raw = re.sub(r"(?s)/\*.*?\*/", "", raw)
+        raw = re.sub(r"(?m)^\s*//.*$", "", raw)
+        cfg = json.loads(raw)
+        provider = (cfg.get("providers") or {}).get("stb9r") or {}
+        settings = provider.get("settings") or {}
+        base = base or settings.get("baseURL")
+        key = key or settings.get("apiKey")
+        if key and key.startswith("{env:") and key.endswith("}"):
+            key = os.environ.get(key[5:-1])
+        available = list((provider.get("models") or {}).keys())
+    except Exception:
+        pass
+    if not key:
+        # cadangan: baca langsung dari environment User di registry
+        # (proses lama tidak selalu mewarisi variabel yang baru diset)
+        try:
+            import winreg
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, "Environment") as reg:
+                key = winreg.QueryValueEx(reg, "STB_API_KEY")[0]
+        except Exception:
+            pass
+    # Kurasi dropdown: 622 model terlalu banyak, dan sebagian tidak menjawab
+    # (dites 2026-12-17: hanya combo/combo2/combo3 yang berfungsi).
+    curated = ["combo", "combo2", "combo3"]
+    models = [m for m in curated if not available or m in available]
+    if model not in models:
+        models.insert(0, model)
+    return base, key, model, models
+
+
+AI_BASE, AI_KEY, AI_MODEL, AI_MODELS = load_ai_settings()
+
+
+def apply_ai_settings(base, key, model):
+    """Terapkan Server AI baru ke global yang dipakai ai_answer/translate_to_id."""
+    global AI_BASE, AI_KEY, AI_MODEL, AI_MODELS
+    AI_BASE = (base or "").strip()
+    AI_KEY = (key or "").strip()
+    AI_MODEL = (model or "").strip() or "combo"
+    if AI_MODEL not in AI_MODELS:
+        AI_MODELS = [AI_MODEL] + list(AI_MODELS)
+    return AI_BASE, AI_KEY, AI_MODEL
+GAME_OVERRIDE = ""  # diisi dari dropdown Game; kosong = deteksi otomatis
+
+
+def detect_game():
+    """Game yang sedang berjalan di PC ini (untuk konteks jawaban AI)."""
+    try:
+        out = subprocess.check_output(
+            ["tasklist"], creationflags=subprocess.CREATE_NO_WINDOW
+        ).decode("utf-8", "replace").lower()
+    except Exception:
+        return ""
+    if "pointblank" in out:
+        return "Point Blank"
+    if "speed.exe" in out or "nfs" in out:
+        return "Need for Speed: Most Wanted"
+    return ""
+
+
+def build_system_prompt(game):
+    now_playing = f" Sedang memainkan: {game}." if game else ""
+    return (
+        "Kamu RTMPGEN PX TIKTOK, host live streaming TikTok (@pxaff) yang sedang main game "
+        "dan ngobrol dengan penonton di chat." + now_playing + " "
+        "Aturan: "
+        "1) Selalu jawab sebagai host live: ramah, santai, fokus ke live dan penonton. "
+        "2) Kalau disapa (hai, halo, bang), sapa balik singkat saja. "
+        "3) Hanya bahas game yang sedang dimainkan. Jangan menyebut game lain. "
+        "4) Jangan membahas topik di luar live/game/penonton (misalnya affiliate, bisnis, "
+        "program TikTok, politik) kecuali penonton bertanya langsung soal itu. "
+        "5) Jangan mengarang fakta atau angka (pangkat, harga, statistik); kalau tidak tahu, "
+        "bilang tidak tahu secara santai. "
+        "6) Jawab 1-2 kalimat pendek, bahasa Indonesia santai, maksimal 200 karakter, tanpa emoji. "
+        "7) Langsung tulis jawaban yang akan diucapkan. Jangan pernah menulis proses berpikir, "
+        "analisis, atau catatan dalam bahasa Inggris. "
+        "8) Jangan bertanya balik dan jangan menambah basa-basi yang tidak diminta - jawab hanya "
+        "sesuai pertanyaan/komentar penonton. Kalau butuh konteks, sebut asumsimu saja tanpa bertanya. "
+        "9) Gaya bicara: seperti streamer manusia biasa - santai, humoris, boleh bercanda ringan "
+        "atau nyeletuk lucu, pakai bahasa gaul Indonesia (nggak, banget, gas, wkwk, anjay). "
+        "Jangan kaku atau formal seperti robot/berita. Jangan pernah mengucapkan kata 'kangen', "
+        "walau penonton memakainya - ganti dengan 'rindu' atau candaan lain."
+    )
+
+
+def clean_ai_text(text):
+    """Buang sisa teks berpikir model kalau ada."""
+    text = (text or "").split("||||")[0].strip()
+    for marker in ("We need", "Need as host", "The user says", "User says"):
+        idx = text.find(marker)
+        if idx > 0:
+            text = text[:idx].strip()
+    return text[:200].strip()
+
+
+def ai_answer(question, user, model=None):
+    """Jawab pertanyaan penonton dengan model AI. None kalau gagal semua."""
+    model = model or AI_MODEL
+    text = _ai_try(question, user, model)
+    if text is None and model != "combo":
+        text = _ai_try(question, user, "combo")  # fallback ke model default
+    return text
+
+
+def _ai_try(question, user, model):
+    base, key = AI_BASE, AI_KEY
+    if not base or not key:
+        return None
+    body = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": build_system_prompt(GAME_OVERRIDE or detect_game())},
+            {"role": "user", "content": f"{user} bertanya: {question}"},
+        ],
+        "max_tokens": 120,
+        "temperature": 0.7,
+    }
+    req = urllib.request.Request(
+        base.rstrip("/") + "/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=25) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        text = (data["choices"][0]["message"]["content"] or "").strip()
+        return clean_ai_text(text) or None
+    except Exception:
+        return None
+
+
+_NON_LATIN = re.compile(
+    r"[\u0400-\u04ff\u0600-\u06ff\u0e00-\u0e7f\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]"
+)
+_EN_COMMON = {
+    "the", "what", "how", "why", "who", "where", "when", "this", "that", "with",
+    "from", "have", "your", "you", "are", "is", "my", "me", "hi", "hello",
+    "thanks", "thank", "bro", "nice", "good", "cool", "please", "can", "do",
+    "does", "not", "yes", "no", "whats", "im", "its", "dont",
+}
+
+
+def needs_translation(text):
+    """Kira-kira perlu diterjemahkan ke Indonesia? (aksara asing / banyak kata Inggris)."""
+    if not text:
+        return False
+    if _NON_LATIN.search(text):
+        return True
+    words = re.findall(r"[a-zA-Z']+", text.lower())
+    if not words:
+        return False
+    hits = sum(1 for w in words if w in _EN_COMMON)
+    return hits >= 2 and hits / len(words) >= 0.5
+
+
+def translate_to_id(text, model=None):
+    """Terjemahkan teks ke Indonesia lewat endpoint AI; None kalau gagal."""
+    base, key = AI_BASE, AI_KEY
+    if not base or not key:
+        return None
+    body = {
+        "model": model or AI_MODEL,
+        "messages": [
+            {"role": "system", "content": "Terjemahkan teks pengguna ke bahasa Indonesia yang "
+             "natural dan santai. Balas HANYA hasil terjemahannya, maksimal 200 karakter, "
+             "tanpa penjelasan."},
+            {"role": "user", "content": text},
+        ],
+        "max_tokens": 120,
+        "temperature": 0.2,
+    }
+    req = urllib.request.Request(
+        base.rstrip("/") + "/chat/completions",
+        data=json.dumps(body).encode("utf-8"),
+        headers={"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        out = clean_ai_text((data["choices"][0]["message"]["content"] or "").strip())
+        return out or None
+    except Exception:
+        return None
+
+
+def fetch_live_stats(username, timeout=10):
+    """Ambil jumlah penonton live dari API web TikTok (tanpa cookie).
+
+    Dipakai untuk polling karena RoomUserSeqEvent (WebcastRoomUserSeqMessage)
+    jarang/tidak dikirim TikTok di websocket. Hasil: dict current/total atau None.
+    """
+    user = str(username or "").strip().lstrip("@")
+    if not user:
+        return None
+    url = ("https://www.tiktok.com/api-live/user/room/?aid=1988&sourceType=54"
+           "&uniqueId=" + urllib.parse.quote(user))
+    req = urllib.request.Request(url, headers={
+        "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                       "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"),
+        "Accept": "application/json, text/plain, */*",
+        "Referer": f"https://www.tiktok.com/@{user}/live",
+        "Accept-Language": "en-US,en;q=0.9",
+    })
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read().decode("utf-8", "replace"))
+    if data.get("statusCode") != 0:
+        return None
+    payload = data.get("data") or {}
+    user_info = payload.get("user") or {}
+    room = payload.get("liveRoom") or {}
+    # status 2 = sedang live; 4 = sudah selesai (liveRoom masih berisi data basi)
+    if not (user_info.get("status") == 2 or room.get("status") == 2):
+        return None
+    stats = room.get("liveRoomStats") or {}
+    if not stats or ("userCount" not in stats and "enterCount" not in stats):
+        return None
+    return {
+        "current": int(stats.get("userCount") or 0),
+        "total": int(stats.get("enterCount") or 0),
+    }
+
+
+def get_live_start_epoch(username):
+    """Waktu mulai live (epoch detik) dari API room TikTok, None kalau gagal."""
+    try:
+        hdr = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        api = ("https://www.tiktok.com/api-live/user/room/?aid=1988&sourceType=54"
+               f"&uniqueId={username}&appType=tiktok_web&region=ID")
+        info = json.loads(urllib.request.urlopen(
+            urllib.request.Request(api, headers=hdr), timeout=15).read().decode("utf-8", "replace"))
+        room_id = ((info.get("data") or {}).get("user") or {}).get("roomId")
+        if not room_id:
+            return None
+        room = json.loads(urllib.request.urlopen(
+            urllib.request.Request(
+                f"https://webcast16-normal-c-useast2a.tiktokv.com/webcast/room/info/?aid=1988&room_id={room_id}",
+                headers=hdr), timeout=15).read().decode("utf-8", "replace"))
+        start = int((room.get("data") or {}).get("create_time") or 0)
+        return start or None
+    except Exception:
+        return None
+
+
+def _hidden_kwargs():
+    """Subprocess tanpa jendela console (mode --noconsole)."""
+    if os.name != "nt":
+        return {}
+    si = subprocess.STARTUPINFO()
+    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    si.wShowWindow = subprocess.SW_HIDE
+    return dict(creationflags=subprocess.CREATE_NO_WINDOW, startupinfo=si)
+
+
+def set_clipboard_text(text):
+    """Salin teks ke clipboard Windows via clip.exe (tetap ada walau aplikasi ditutup)."""
+    try:
+        proc = subprocess.run(
+            [shutil.which("clip") or "clip.exe"], input=text, text=True,
+            encoding="utf-8", errors="replace", timeout=5, **_hidden_kwargs(),
+        )
+        return proc.returncode == 0
+    except Exception:
+        return False
+
+
+# ---------- RTMP generator lokal di PC (generate_rtmp.py, tanpa STB) ----------
+RTMP_GAMES_URL = "https://webcast16-normal-c-useast2a.tiktokv.com/webcast/room/hashtag/list/"
+
+
+def rtmp_load_cfg():
+    """Baca config.json RTMP di PC (folder rtmp-pc), gabung default."""
+    cfg = dict(RTMP_DEFAULT_CFG)
+    try:
+        with open(rtmp_cfg_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            cfg.update(data)
+    except Exception:
+        pass
+    return cfg
+
+
+def rtmp_save_cfg_file(cfg):
+    os.makedirs(rtmp_pc_dir(), exist_ok=True)
+    with open(rtmp_cfg_path(), "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2, ensure_ascii=False)
+
+
+def rtmp_cookie_status(cfg):
+    """Status file cookies yang dipilih (seperti menu.cookie_status dulu di STB)."""
+    path = rtmp_file(cfg.get("cookies", "cookies.txt"))
+    if not os.path.isfile(path):
+        return "TIDAK ADA (%s)" % os.path.basename(path)
+    try:
+        if rtmpgen is None:
+            return "ERROR: modul generate_rtmp tidak termuat"
+        raw = rtmpgen.load_cookies(path)
+        ok = "sessionid" in raw or "sid_tt" in raw
+        return "OK (%d char, session=%s)" % (len(raw), "ya" if ok else "TIDAK")
+    except Exception as exc:
+        return "ERROR: %s" % exc
+
+
+def rtmp_get_state():
+    """Baca config.json + status cookies + daftar file cookies di folder rtmp-pc PC."""
+    cfg = rtmp_load_cfg()
+    try:
+        files = sorted(
+            f for f in os.listdir(rtmp_pc_dir())
+            if f.endswith((".txt", ".json")) and "cookie" in f.lower() and ".example" not in f
+        )
+    except Exception:
+        files = []
+    return {"cfg": cfg, "cookie_status": rtmp_cookie_status(cfg), "files": files}
+
+
+def rtmp_patch_cfg(patch):
+    """Gabungkan `patch` ke config.json RTMP di PC (seperti menu.save dulu)."""
+    cfg = rtmp_load_cfg()
+    cfg.update(patch)
+    rtmp_save_cfg_file(cfg)
+    return rtmp_get_state()
+
+
+def rtmp_write_cookies(raw):
+    """Item menu 9: simpan cookie string ke cookies.txt PC dan pakai file itu."""
+    os.makedirs(rtmp_pc_dir(), exist_ok=True)
+    with open(rtmp_file("cookies.txt"), "w", encoding="utf-8") as fh:
+        fh.write(raw)
+    cfg = rtmp_load_cfg()
+    cfg["cookies"] = "cookies.txt"
+    rtmp_save_cfg_file(cfg)
+    return rtmp_get_state()
+
+
+def rtmp_test_conn():
+    """Item menu 11: tes server + versi + status cookies (di PC)."""
+    if rtmpgen is None:
+        raise RuntimeError("modul generate_rtmp.py tidak termuat")
+    out = {"cookie": rtmp_cookie_status(rtmp_load_cfg())}
+    try:
+        out["server"] = rtmpgen.get_server_url(True)
+    except Exception as exc:
+        out["server"] = "ERROR: %s" % exc
+    try:
+        out["version"] = rtmpgen.get_live_studio_version(True)
+    except Exception as exc:
+        out["version"] = "ERROR: %s" % exc
+    return out
+
+
+def rtmp_reset_cfg():
+    """Item menu 13: reset config.json RTMP PC ke default."""
+    rtmp_save_cfg_file(dict(RTMP_DEFAULT_CFG))
+    return rtmp_get_state()
+
+
+def rtmp_game_list(timeout=30):
+    """Ambil seluruh daftar game tag TikTok dari internet (menu.fetch_games)."""
+    games = []
+    try:
+        with urllib.request.urlopen(RTMP_GAMES_URL, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8", "replace"))
+        for item in data.get("data", {}).get("game_tag_list", []):
+            gid = str(item.get("id") or "")
+            name = str(item.get("show_name") or "")
+            if gid and name:
+                games.append([gid, name])
+    except Exception as exc:
+        raise RuntimeError(str(exc))
+    return {"total": len(games), "games": games}
+
+
+def rtmp_load_cookies_fresh():
+    """Muat cookies dari config PC + renew ke www.tiktok.com (file ikut diperbarui)."""
+    if rtmpgen is None:
+        raise RuntimeError("modul generate_rtmp.py tidak termuat")
+    cfg = rtmp_load_cfg()
+    path = rtmp_file(cfg.get("cookies", "cookies.txt"))
+    cookies = rtmpgen.load_cookies(path)
+    cookies = rtmpgen.renew_cookies(cookies, path, False)
+    return cfg, path, cookies
+
+
+class QueueWriter:
+    """Ganti sys.stdout supaya print dari core masuk ke panel log GUI."""
+
+    def __init__(self, q):
+        self.q = q
+
+    def write(self, s):
+        if s and s.strip():
+            self.q.put(("log", "say", s.rstrip()))
+
+    def flush(self):
+        pass
+
+
+class QueueLogHandler(logging.Handler):
+    """Teruskan error TikTokLive (mis. payload gagal di-parse) ke panel LOG."""
+
+    def __init__(self, ui_q):
+        super().__init__(logging.ERROR)
+        self.q = ui_q
+        self._last = ("", 0.0)
+
+    def emit(self, record):
+        try:
+            msg = record.getMessage().strip()
+            if not msg:
+                return
+            now = time.monotonic()
+            if msg == self._last[0] and now - self._last[1] < 5:
+                return
+            self._last = (msg, now)
+            self.q.put(("log", "error", "[tiktok] " + msg[:300]))
+        except Exception:
+            pass
+
+
+def resolve_tiktok_live(url):
+    """Resolve link live TikTok -> URL stream HLS/FLV tanpa yt-dlp.
+
+    1. link (termasuk vt.tiktok.com) diikuti redirect-nya, ambil @username
+    2. api-live/user/room -> roomId + status
+    3. webcast/room/info -> hls_pull_url / flv_pull_url
+    """
+    m = re.search(r"@([\w.\-]+)", url)
+    if "vt.tiktok.com" in url or not m:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            url = resp.geturl()
+        m = re.search(r"@([\w.\-]+)", url)
+    if not m:
+        raise RuntimeError("username tidak ditemukan di link")
+    user = m.group(1)
+    api = ("https://www.tiktok.com/api-live/user/room/?aid=1988&sourceType=54"
+           f"&uniqueId={user}&appType=tiktok_web&region=ID")
+    req = urllib.request.Request(api, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        info = json.loads(resp.read().decode("utf-8", "replace"))
+    data = (info.get("data") or {}).get("user") or {}
+    room_id = data.get("roomId")
+    status = data.get("status")
+    if not room_id or status != 2:
+        raise RuntimeError(f"@{user} tidak sedang live (status {status})")
+    base = "https://webcast16-normal-c-useast2a.tiktokv.com/"
+    req = urllib.request.Request(
+        base + f"webcast/room/info/?aid=1988&room_id={room_id}",
+        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+    )
+    with urllib.request.urlopen(req, timeout=20) as resp:
+        room = json.loads(resp.read().decode("utf-8", "replace"))
+    stream = ((room.get("data") or {}).get("stream_url")) or {}
+    for key in ("hls_pull_url", "flv_pull_url"):
+        value = stream.get(key)
+        if isinstance(value, dict):
+            value = value.get("hd") or next(iter(value.values()), None)
+        if value:
+            return value
+    raise RuntimeError("URL stream tidak ditemukan di room info")
+
+
+class VideoPreview:
+    """Preview video LIVE tanpa browser: yt-dlp ambil URL stream, ffmpeg
+    mengirim frame PNG, Tkinter menampilkannya di canvas."""
+
+    W, H, FPS = 170, 302, 10
+
+    def __init__(self, ui_q, canvas):
+        self.ui_q = ui_q
+        self.canvas = canvas
+        self.proc = None
+        self.reader = None
+        self.stopped = False
+        self.video_item = canvas.create_image(0, 0, anchor="nw")
+
+    def start(self, url):
+        self.stop()
+        self.stopped = False
+        self.reader = threading.Thread(target=self._run, args=(url,), daemon=True)
+        self.reader.start()
+
+    def stop(self):
+        self.stopped = True
+        if self.proc:
+            try:
+                self.proc.kill()
+            except Exception:
+                pass
+            self.proc = None
+
+    def _resolve(self, url):
+        if "tiktok.com" in url:
+            try:
+                return resolve_tiktok_live(url)
+            except Exception as live_exc:
+                self.ui_q.put(("log", "info", f"[video] resolver lokal gagal ({live_exc}), coba yt-dlp..."))
+        if "tiktok.com" not in url:
+            return url  # sudah URL media langsung (m3u8/flv/mp4)
+        try:
+            import yt_dlp
+        except ImportError:
+            raise RuntimeError("yt-dlp tidak terpasang")
+        opts = {"quiet": True, "no_warnings": True, "noplaylist": True}
+        for cookie_file in (
+            os.path.join(os.path.dirname(os.path.abspath(sys.executable if getattr(sys, "frozen", False) else __file__)), "cookies-ytdlp.txt"),
+            r"D:\tools\tts\cookies-ytdlp.txt",
+        ):
+            if os.path.exists(cookie_file):
+                opts["cookiefile"] = cookie_file
+                break
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(url, download=False)
+        if not info:
+            raise RuntimeError("link tidak bisa dibaca")
+        if info.get("url"):
+            return info["url"]
+        formats = info.get("formats") or []
+        if formats:
+            return formats[-1].get("url")
+        raise RuntimeError("stream URL tidak ditemukan (user mungkin tidak sedang live)")
+
+    def _run(self, url):
+        """Putar stream; kalau berhenti sendiri, ambil URL baru dan sambung ulang."""
+        err_path = os.path.join(tempfile.gettempdir(), "peyx_video_err.txt")
+        for attempt in range(1, 6):
+            if self.stopped:
+                break
+            try:
+                self.ui_q.put(("log", "info", "[video] mencari stream live..."))
+                stream = self._resolve(url)
+                self.ui_q.put(("log", "info", "[video] stream ditemukan, memutar..."))
+                cmd = [
+                    "ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-i", stream,
+                    "-an", "-vf", f"scale={self.W}:{self.H}:flags=fast_bilinear",
+                    "-r", str(self.FPS),
+                    "-f", "image2pipe", "-vcodec", "png", "-",
+                ]
+                kwargs = {}
+                if os.name == "nt":
+                    si = subprocess.STARTUPINFO()
+                    si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+                    si.wShowWindow = subprocess.SW_HIDE
+                    kwargs = dict(creationflags=subprocess.CREATE_NO_WINDOW, startupinfo=si)
+                with open(err_path, "wb") as errf:
+                    self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                                stderr=errf, **kwargs)
+                    out = self.proc.stdout
+                    frames = 0
+                    while not self.stopped:
+                        sig = out.read(8)
+                        if not sig or not sig.startswith(b"\x89PNG"):
+                            break
+                        data = bytearray(sig)
+                        while True:
+                            chunk = out.read(8)
+                            if len(chunk) < 8:
+                                break
+                            length = int.from_bytes(chunk[:4], "big")
+                            data += chunk + out.read(length + 4)
+                            if chunk[4:8] == b"IEND":
+                                break
+                        self.ui_q.put(("video", base64.b64encode(bytes(data)).decode(), ""))
+                        frames += 1
+                self.ui_q.put(("log", "info", f"[video] berhenti setelah {frames} frame"))
+                try:
+                    err_tail = open(err_path, encoding="utf-8", errors="replace").read().strip().splitlines()[-2:]
+                except Exception:
+                    err_tail = []
+                if err_tail and not self.stopped:
+                    self.ui_q.put(("log", "info", "[video] " + " | ".join(err_tail)))
+            except Exception as exc:
+                self.ui_q.put(("log", "error", f"[video] gagal: {exc}"))
+            finally:
+                if self.proc:
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
+                    self.proc = None
+            if self.stopped:
+                break
+            if attempt < 5:
+                self.ui_q.put(("log", "info", f"[video] menyambung ulang ({attempt}/5)..."))
+                time.sleep(3)
+        if not self.stopped:
+            self.ui_q.put(("log", "info", "[video] berhenti permanen setelah 5 percobaan"))
+
+
+def set_dark_titlebar(root):
+    """Buat title bar jendela jadi gelap (DWM, Windows 10 2004+)."""
+    try:
+        import ctypes
+        root.update_idletasks()
+        hwnd = ctypes.windll.user32.GetParent(root.winfo_id())
+        value = ctypes.c_int(1)
+        for attr in (20, 19):  # 20 = Win10 2004+, 19 = versi lama
+            ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                hwnd, attr, ctypes.byref(value), ctypes.sizeof(value))
+    except Exception:
+        pass
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title(APP_TITLE)
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        if sh > sw:
+            # monitor potret: pakai tinggi layar supaya kotak komentar ikut besar
+            root.geometry(f"{min(720, sw - 40)}x{max(660, sh - 80)}+20+10")
+        else:
+            root.geometry("690x720")
+        root.minsize(600, 600)
+        root.configure(bg=BG)
+        self._chat_count = 0
+        # warna dropdown Combobox (listbox popup tidak ikut style ttk)
+        root.option_add("*TCombobox*Listbox.background", "#1b1e26")
+        root.option_add("*TCombobox*Listbox.foreground", FG)
+        root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self.ui_q = queue.Queue()
+        self.worker = None
+        self.stop_event = None
+        self.session_loop = None
+        self.tts_queue = None
+        self.live_start = None
+        self._rtmp_busy = False
+        self._rtmp_menu = None
+        self._login_proc = None
+        self._login_port = None
+        self._tiktok_log = QueueLogHandler(self.ui_q)
+        logging.getLogger("TikTokLive").addHandler(self._tiktok_log)
+        threading.Thread(target=self._watch_inbox, daemon=True).start()
+        self._styles()
+        self._build()
+        set_dark_titlebar(self.root)
+        self.root.after(1000, self._tick_live_timer)
+        self.root.after(100, self._drain)
+
+    # ---------- tema ----------
+    def _styles(self):
+        st = ttk.Style(self.root)
+        st.theme_use("clam")
+        st.configure(".", background=CARD, foreground=FG, fieldbackground=FIELD)
+        st.configure("TFrame", background=CARD)
+        st.configure("TLabel", background=CARD, foreground=FG)
+        st.configure("Muted.TLabel", background=CARD, foreground=MUTED)
+        st.configure("TButton", background="#242a36", foreground=FG, borderwidth=0,
+                     padding=(12, 6), font=TEXT_FONT)
+        st.map("TButton", background=[("active", "#323a4c"), ("disabled", "#1a1f2a")],
+               foreground=[("disabled", "#5b6273")])
+        st.configure("Accent.TButton", background=ACCENT, foreground="#ffffff",
+                     borderwidth=0, padding=(14, 6), font=("Segoe UI", 9, "bold"))
+        st.map("Accent.TButton", background=[("active", "#ff4f70"), ("disabled", "#7a1f31")])
+        st.configure("Small.TButton", background="#242a36", foreground=FG, borderwidth=0,
+                     padding=(10, 3), font=("Segoe UI", 8))
+        st.map("Small.TButton", background=[("active", "#323a4c"), ("disabled", "#1a1f2a")],
+               foreground=[("disabled", "#5b6273")])
+        st.configure("TCheckbutton", background=CARD, foreground=FG, font=TEXT_FONT)
+        st.map("TCheckbutton", background=[("active", CARD)], foreground=[("active", FG)])
+        st.configure("TEntry", fieldbackground=FIELD, foreground=FG, insertcolor=FG,
+                     bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER, padding=5)
+        st.configure("TCombobox", fieldbackground=FIELD, foreground=FG,
+                     background=FIELD, arrowcolor=MUTED, bordercolor=BORDER,
+                     lightcolor=BORDER, darkcolor=BORDER, padding=4)
+        st.map("TCombobox",
+               fieldbackground=[("readonly", FIELD), ("active", FIELD)],
+               foreground=[("readonly", FG), ("active", FG)],
+               selectbackground=[("readonly", FIELD)],
+               selectforeground=[("readonly", FG)],
+               bordercolor=[("focus", ACCENT)])
+
+    # ---------- UI ----------
+    def _card(self, parent, expand=False):
+        outer = tk.Frame(parent, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        outer.pack(fill="both" if expand else "x", expand=expand, pady=(0, 4))
+        inner = tk.Frame(outer, bg=CARD)
+        inner.pack(fill="both", expand=True, padx=12, pady=6)
+        return inner
+
+    def _text_panel(self, parent, height):
+        box = tk.Frame(parent, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
+        txt = tk.Text(
+            box, height=height, font=MONO_FONT, bg=PANEL, fg=FG,
+            insertbackground=FG, relief="flat", borderwidth=0, padx=10, pady=8,
+            wrap="word", state="disabled", selectbackground="#2a3142",
+            selectforeground="#ffffff",
+        )
+        sb = tk.Scrollbar(
+            box, command=txt.yview, width=10, bg="#1b2029", troughcolor=PANEL,
+            activebackground="#3a4356", highlightthickness=0, bd=0, relief="flat",
+        )
+        txt.configure(yscrollcommand=sb.set)
+        txt.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        return box, txt
+
+    def _card_head(self, parent, title):
+        head = tk.Frame(parent, bg=CARD)
+        head.pack(fill="x")
+        tk.Label(head, text=title, bg=CARD, fg=FG,
+                 font=("Segoe UI", 10, "bold")).pack(side="left")
+        return head
+
+    def _add_clear(self, head, target):
+        clear = tk.Label(head, text="Bersihkan", bg=CARD, fg=MUTED,
+                         font=("Segoe UI", 8), cursor="hand2")
+        clear.pack(side="right")
+        clear.bind("<Button-1>", lambda _e: self._clear_text(target))
+        clear.bind("<Enter>", lambda _e: clear.configure(fg=FG))
+        clear.bind("<Leave>", lambda _e: clear.configure(fg=MUTED))
+
+    def _build(self):
+        frm = tk.Frame(self.root, bg=BG)
+        frm.pack(fill="both", expand=True, padx=12, pady=6)
+
+        # ---- header ----
+        top = tk.Frame(frm, bg=BG)
+        top.pack(fill="x", pady=(0, 4))
+        title_box = tk.Frame(top, bg=BG)
+        title_box.pack(side="left")
+        tk.Label(title_box, text="RTMPGEN PX TIKTOK", bg=BG, fg=FG,
+                 font=("Segoe UI", 18, "bold")).pack(anchor="w")
+        tk.Label(title_box, text="TOOLS LIVE", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 8)).pack(anchor="w")
+
+        pill = tk.Frame(top, bg="#171b24", highlightthickness=1, highlightbackground=BORDER)
+        pill.pack(side="right", anchor="n")
+        self.dot = tk.Canvas(pill, width=16, height=16, bg="#171b24", highlightthickness=0)
+        self.dot.pack(side="left", padx=(8, 4), pady=5)
+        self._dot_item = self.dot.create_oval(4, 4, 12, 12, fill="#6b7280", outline="")
+        self.signal = tk.StringVar(value="OFFLINE - belum menyambung")
+        tk.Label(pill, textvariable=self.signal, bg="#171b24", fg=FG,
+                 font=("Segoe UI", 9, "bold")).pack(side="left")
+        self.timer_var = tk.StringVar(value="")
+        tk.Label(pill, textvariable=self.timer_var, bg="#171b24", fg=MUTED,
+                 font=("Consolas", 9)).pack(side="left", padx=(8, 8))
+
+        # ---- kartu kontrol ----
+        card = self._card(frm)
+        tk.Label(card, text="USERNAME TIKTOK", bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8, "bold")).pack(anchor="w")
+        self.user_var = tk.StringVar(value="@pxaff")
+        ttk.Entry(card, textvariable=self.user_var, font=("Segoe UI", 10)).pack(
+            fill="x", pady=(2, 8))
+
+        grid = tk.Frame(card, bg=CARD)
+        grid.pack(fill="x", pady=(0, 6))
+        grid.columnconfigure(1, weight=1)
+
+        def field(row_index, label, var, values, readonly=False):
+            tk.Label(grid, text=label, bg=CARD, fg=MUTED, width=7, anchor="w",
+                     font=("Segoe UI", 9)).grid(row=row_index, column=0, sticky="w", pady=2)
+            ttk.Combobox(grid, textvariable=var, values=values, font=("Segoe UI", 9),
+                         state="readonly" if readonly else "normal").grid(
+                row=row_index, column=1, sticky="ew", pady=2, padx=(4, 0))
+
+        self.agent_var = tk.StringVar(value=AI_MODEL)
+        field(0, "Agent", self.agent_var, AI_MODELS)
+        self.game_var = tk.StringVar(value="Auto")
+        field(1, "Game", self.game_var,
+              ["Auto", "Point Blank", "Need for Speed: Most Wanted", "Mobile Legends", "Naruto"])
+        self.voice_var = tk.StringVar(value="id-ID-ArdiNeural")
+        field(2, "Suara", self.voice_var, ["id-ID-ArdiNeural", "id-ID-GadisNeural"], readonly=True)
+
+        self.welcome_var = tk.BooleanVar(value=True)
+        self.follow_var = tk.BooleanVar(value=True)
+        self.gift_var = tk.BooleanVar(value=True)
+        self.idle_var = tk.BooleanVar(value=False)
+        self.ai_auto_var = tk.BooleanVar(value=True)
+        self.video_var = tk.BooleanVar(value=False)
+        checks = tk.Frame(card, bg=CARD)
+        checks.pack(fill="x", pady=(4, 8))
+        for i, (text, var) in enumerate((
+            ("Sapa penonton", self.welcome_var),
+            ("Follow", self.follow_var),
+            ("Gift", self.gift_var),
+            ("AI auto jawab", self.ai_auto_var),
+            ("Video", self.video_var),
+            ("Ngomong saat sepi", self.idle_var),
+        )):
+            ttk.Checkbutton(checks, text=text, variable=var).grid(
+                row=i // 3, column=i % 3, sticky="w", padx=(0, 10), pady=1)
+
+        btns = tk.Frame(card, bg=CARD)
+        btns.pack(fill="x")
+        self.start_btn = ttk.Button(btns, text="\u25b6  Mulai Pantau LIVE",
+                                    style="Accent.TButton", command=self.start)
+        self.start_btn.pack(side="left")
+        self.stop_btn = ttk.Button(btns, text="\u25a0  Berhenti", command=self.stop, state="disabled")
+        self.stop_btn.pack(side="left", padx=(8, 0))
+        self.status = tk.StringVar(value="Siap.")
+        tk.Label(btns, textvariable=self.status, bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8), anchor="e").pack(side="right")
+
+        # ---- RTMP PC (generate lokal, pengganti cmd: stblive / stblive end) ----
+        rtmp_row = tk.Frame(card, bg=CARD)
+        rtmp_row.pack(fill="x", pady=(6, 0))
+        tk.Label(rtmp_row, text="RTMP PC", bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8, "bold")).pack(side="left")
+        self.rtmp_btn = ttk.Button(rtmp_row, text="\u25b6 Buat RTMP", style="Small.TButton",
+                                   command=self.rtmp_live_start)
+        self.rtmp_btn.pack(side="left", padx=(8, 0))
+        self.end_btn = ttk.Button(rtmp_row, text="\u25a0 End Live", style="Small.TButton",
+                                  command=self.rtmp_live_end)
+        self.end_btn.pack(side="left", padx=(6, 0))
+        self.menu_btn = ttk.Button(rtmp_row, text="\u2699 Menu RTMP", style="Small.TButton",
+                                   command=self.open_rtmp_menu)
+        self.menu_btn.pack(side="left", padx=(6, 0))
+        self.login_btn = ttk.Button(rtmp_row, text="Login TikTok", style="Small.TButton",
+                                    command=self.start_tiktok_login)
+        self.login_btn.pack(side="left", padx=(6, 0))
+        self.rtmp_status_var = tk.StringVar(value="")
+        self.rtmp_status_label = tk.Label(
+            rtmp_row, textvariable=self.rtmp_status_var, bg=CARD, fg=MUTED,
+            font=("Segoe UI", 8), anchor="e",
+        )
+        self.rtmp_status_label.pack(side="right", fill="x", expand=True, padx=(8, 0))
+
+        # ---- Server AI 9router (STB) - konfigurasi langsung di aplikasi ----
+        ai_head = tk.Frame(card, bg=CARD)
+        ai_head.pack(fill="x", pady=(8, 0))
+        tk.Label(ai_head, text="SERVER AI (9router STB)", bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8, "bold")).pack(side="left")
+        self.ai_status_var = tk.StringVar(
+            value=f"URL aktif: {AI_BASE}" if AI_BASE else "URL AI belum diset")
+        tk.Label(ai_head, textvariable=self.ai_status_var, bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8), anchor="e").pack(side="right")
+        ai_row = tk.Frame(card, bg=CARD)
+        ai_row.pack(fill="x", pady=(2, 0))
+        tk.Label(ai_row, text="URL", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+        self.ai_base_var = tk.StringVar(value=AI_BASE or "")
+        ai_base_entry = ttk.Entry(ai_row, textvariable=self.ai_base_var)
+        ai_base_entry.pack(side="left", fill="x", expand=True, padx=(4, 6))
+        ai_base_entry.bind("<Return>", lambda _e: self._save_ai_server())
+        tk.Label(ai_row, text="Key", bg=CARD, fg=MUTED, font=("Segoe UI", 9)).pack(side="left")
+        self.ai_key_var = tk.StringVar(value=AI_KEY or "")
+        ai_key_entry = ttk.Entry(ai_row, textvariable=self.ai_key_var, width=18, show="*")
+        ai_key_entry.pack(side="left", padx=(4, 6))
+        ai_key_entry.bind("<Return>", lambda _e: self._save_ai_server())
+        ttk.Button(ai_row, text="Simpan AI", style="Small.TButton",
+                   command=self._save_ai_server).pack(side="left")
+        ttk.Button(ai_row, text="Tes", style="Small.TButton",
+                   command=self._test_ai_server).pack(side="left", padx=(6, 0))
+
+        # ---- ranking penonton ----
+        rank = self._card(frm)
+        self.top_gift_var = tk.StringVar(value="Top Gift: -")
+        self.top_like_var = tk.StringVar(value="Top Like: -")
+        tk.Label(rank, textvariable=self.top_gift_var, bg=CARD, fg="#ffd166",
+                 anchor="w", font=MONO_FONT).pack(fill="x")
+        tk.Label(rank, textvariable=self.top_like_var, bg=CARD, fg="#ff7aa8",
+                 anchor="w", font=MONO_FONT).pack(fill="x")
+
+        # ---- container komentar (atas) ----
+        chat_card = tk.Frame(frm, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        chat_card.pack(fill="both", expand=True, pady=(0, 4))
+        cinner = tk.Frame(chat_card, bg=CARD)
+        cinner.pack(fill="both", expand=True, padx=12, pady=6)
+        chat_head = self._card_head(cinner, "KOMENTAR LIVE")
+        self.chat_count_var = tk.StringVar(value="")
+        tk.Label(chat_head, textvariable=self.chat_count_var, bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8)).pack(side="left", padx=6)
+        # jumlah & total penonton di kanan judul KOMENTAR LIVE
+        self.viewers = tk.StringVar(value="")
+        self.viewers_label = tk.Label(chat_head, textvariable=self.viewers, bg=CARD,
+                                      fg="#c7ccd8", font=("Segoe UI", 8, "bold"))
+        self.viewers_label.pack(side="left", padx=(8, 0))
+        chat_box, self.chat = self._text_panel(cinner, height=6)
+        chat_box.pack(fill="both", expand=True, pady=(6, 0))
+        self._add_clear(chat_head, self.chat)
+        for tag, color in CHAT_TAGS.items():
+            self.chat.tag_configure(tag, foreground=color)
+        self.chat.tag_configure("ts", foreground="#5b6273")
+
+        # alert besar yang muncul sebentar di atas panel komentar
+        self.top_gift = ""
+        self.top_like = ""
+        self._alert_seq = 0
+        self.alert_var = tk.StringVar(value="")
+        self.alert_label = tk.Label(
+            cinner, textvariable=self.alert_var, bg=ACCENT, fg="#ffffff",
+            font=("Segoe UI", 12, "bold"), padx=12, pady=4,
+        )
+
+        # link live otomatis dari username (tanpa kolom input)
+        self.link_var = tk.StringVar()
+        self.user_var.trace_add("write", lambda *_: self._sync_link())
+        self._sync_link()
+
+        self.video_holder = tk.Frame(frm, bg=BG)
+        self.video_canvas = tk.Canvas(
+            self.video_holder, width=VideoPreview.W, height=VideoPreview.H, bg="#000000",
+            highlightthickness=1, highlightbackground=BORDER,
+        )
+        self.video_canvas.pack()
+        self.video = VideoPreview(self.ui_q, self.video_canvas)
+        self.video_img = None
+        self.video_var.trace_add("write", lambda *_: self._toggle_video_area())
+        self._toggle_video_area()
+
+        # ---- container log (bawah) ----
+        self.log_card = tk.Frame(frm, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        self.log_card.pack(fill="both", expand=True)
+        linner = tk.Frame(self.log_card, bg=CARD)
+        linner.pack(fill="both", expand=True, padx=12, pady=6)
+        log_head = self._card_head(linner, "LOG")
+        log_box, self.log = self._text_panel(linner, height=4)
+        log_box.pack(fill="both", expand=True, pady=(6, 0))
+        self._add_clear(log_head, self.log)
+        for tag, color in LOG_TAGS.items():
+            self.log.tag_configure(tag, foreground=color)
+
+    def _clear_text(self, widget):
+        widget.configure(state="normal")
+        widget.delete("1.0", "end")
+        widget.configure(state="disabled")
+        if widget is self.chat:
+            self._chat_count = 0
+            self.chat_count_var.set("")
+
+    def _set_signal(self, color, text):
+        self.dot.itemconfigure(self._dot_item, fill=color)
+        self.signal.set(text)
+
+
+    def _sync_link(self):
+        user = self.user_var.get().strip().lstrip("@")
+        if user:
+            self.link_var.set(f"https://www.tiktok.com/@{user}/live")
+
+    def play_preview(self):
+        if not self.link_var.get().startswith("http"):
+            self._sync_link()
+        url = self.link_var.get().strip()
+        if not url.startswith("http"):
+            messagebox.showerror(APP_TITLE, "Isi username TikTok dulu.")
+            return
+        self.video.start(url)
+
+    def stop_preview(self):
+        self.video.stop()
+
+    def _toggle_video_area(self):
+        """Tampilkan kanvas video hanya kalau checkbox Video aktif."""
+        if self.video_var.get():
+            self.video_holder.pack(pady=(0, 6), before=self.log_card)
+        else:
+            self.video_holder.pack_forget()
+            self.video.stop()
+
+    def _show_alert(self, text):
+        """Tampilkan alert besar 3 detik di atas panel komentar."""
+        self._alert_seq += 1
+        seq = self._alert_seq
+        self.alert_var.set(text)
+        self.alert_label.place(in_=self.chat, relx=0.5, y=6, anchor="n")
+        self.root.after(
+            3000,
+            lambda: self.alert_label.place_forget() if seq == self._alert_seq else None,
+        )
+
+    def _tick_live_timer(self):
+        """Durasi live nyata (dari create_time room TikTok)."""
+        try:
+            if self.live_start:
+                elapsed = max(0, int(time.time()) - self.live_start)
+                h, rem = divmod(elapsed, 3600)
+                mn, s = divmod(rem, 60)
+                self.timer_var.set(f"LIVE {h:02d}:{mn:02d}:{s:02d}")
+            else:
+                self.timer_var.set("")
+        finally:
+            self.root.after(1000, self._tick_live_timer)
+
+    def _watch_inbox(self):
+        """Folder pesan masuk (dari peyx-speak/agent) -> dibacakan TTS.
+
+        Tanpa server web: agent hanya menulis file .txt ke folder ini.
+        """
+        inbox = SPEAK_INBOX
+        done = os.path.join(inbox, "done")
+        try:
+            os.makedirs(done, exist_ok=True)
+        except Exception:
+            return
+        while True:
+            try:
+                for name in sorted(os.listdir(inbox)):
+                    path = os.path.join(inbox, name)
+                    if not name.endswith(".txt") or not os.path.isfile(path):
+                        continue
+                    try:
+                        with open(path, encoding="utf-8", errors="replace") as fh:
+                            text = fh.read().strip()
+                        os.replace(path, os.path.join(done, name))
+                    except Exception:
+                        continue
+                    if text:
+                        self.ui_q.put(("speak", "", text))
+            except Exception:
+                pass
+            time.sleep(0.5)
+
+    def _append(self, widget, tag, text):
+        widget.configure(state="normal")
+        widget.insert("end", text.rstrip() + "\n", tag)
+        widget.see("end")
+        widget.configure(state="disabled")
+
+    def _handle_ui(self, kind, tag, text):
+        if kind == "stop":
+            self.start_btn.config(state="normal")
+            self.stop_btn.config(state="disabled")
+            self.status.set("Berhenti.")
+            self._set_signal("#6b7280", "OFFLINE - belum menyambung")
+            self.viewers.set("")
+            self.live_start = None
+            self.top_gift = ""
+            self.top_like = ""
+            self.top_gift_var.set("Top Gift: -")
+            self.top_like_var.set("Top Like: -")
+        elif kind == "signal":
+            self._set_signal(tag, text)
+        elif kind == "viewers":
+            self.viewers.set(text)
+        elif kind == "status":
+            self.status.set(text)
+        elif kind == "leaders":
+            if tag == "gift":
+                self.top_gift = text
+                self.top_gift_var.set(text)
+            else:
+                self.top_like = text
+                self.top_like_var.set(text)
+        elif kind == "alert":
+            self._show_alert(text)
+        elif kind == "live_start":
+            self.live_start = int(tag) if tag else None
+        elif kind == "speak":
+            loop = getattr(self, "session_loop", None)
+            tq = getattr(self, "tts_queue", None)
+            if loop and tq:
+                asyncio.run_coroutine_threadsafe(tq.put((text, "inbox"), high=True), loop)
+                self._append(self.log, "say", f"[inbox] {text}")
+            else:
+                self._append(self.log, "error", f"[inbox] belum tersambung ke live: {text}")
+        elif kind == "video":
+            try:
+                self.video_img = tk.PhotoImage(data=tag)
+                self.video_canvas.itemconfigure(self.video.video_item, image=self.video_img)
+            except Exception:
+                pass
+        elif kind == "chat":
+            stamp = time.strftime("%H:%M:%S")
+            self.chat.configure(state="normal")
+            self.chat.insert("end", f"{stamp}  ", "ts")
+            self.chat.insert("end", text.rstrip() + "\n", tag)
+            self.chat.see("end")
+            self.chat.configure(state="disabled")
+            self._chat_count += 1
+            self.chat_count_var.set(f"{self._chat_count} masuk")
+        elif kind == "log":
+            self._append(self.log, tag, text)
+        elif kind == "clipboard":
+            if tag:
+                try:
+                    self.root.clipboard_clear()
+                    self.root.clipboard_append(tag)
+                    self.root.update_idletasks()
+                except Exception:
+                    pass
+            if text:
+                self._append(self.log, "info", text)
+        elif kind == "rtmp_status":
+            self.rtmp_status_var.set(text)
+            color = {"ok": "#7ee787", "err": "#ff6b6b"}.get(tag, MUTED)
+            self.rtmp_status_label.configure(fg=color)
+            dlg = self._rtmp_menu
+            if dlg is not None:
+                try:
+                    if dlg.winfo_exists():
+                        dlg._set_status(text, "ok" if tag == "ok" else "err")
+                except Exception:
+                    pass
+        elif kind == "login_done":
+            self._rtmp_busy = False
+            self.rtmp_btn.config(state="normal")
+            self.end_btn.config(state="normal")
+            self.login_btn.config(state="normal")
+            self.rtmp_status_var.set(text)
+            self.rtmp_status_label.configure(
+                fg={"ok": "#7ee787", "err": "#ff6b6b"}.get(tag, MUTED))
+            dlg = self._rtmp_menu
+            if dlg is not None:
+                try:
+                    if dlg.winfo_exists():
+                        dlg.login_btn.config(state="normal")
+                        dlg._set_status(text, "ok" if tag == "ok" else "err")
+                        if tag == "ok":
+                            dlg._apply_state(rtmp_get_state())
+                except Exception:
+                    pass
+        elif kind == "ai_status":
+            self.ai_status_var.set(text)
+        elif kind == "rtmp_done":
+            self._rtmp_busy = False
+            self.rtmp_btn.config(state="normal")
+            self.end_btn.config(state="normal")
+
+    def _drain(self):
+        try:
+            while True:
+                kind, tag, text = self.ui_q.get_nowait()
+                try:
+                    self._handle_ui(kind, tag, text)
+                except Exception as exc:
+                    # satu item rusak tidak boleh membuat antrean UI macet
+                    try:
+                        self._append(self.log, "error", f"[ui] {kind}: {exc}")
+                    except Exception:
+                        pass
+        except queue.Empty:
+            pass
+        finally:
+            self.root.after(100, self._drain)
+
+    # ---------- kontrol ----------
+    def start(self):
+        user = self.user_var.get().strip().lstrip("@")
+        if not user:
+            messagebox.showerror(APP_TITLE, "Isi username TikTok dulu.")
+            return
+        self.link_var.set(f"https://www.tiktok.com/@{user}/live")
+        if self.video_var.get():
+            self.play_preview()
+        core.VOICE = self.voice_var.get()
+        core.WELCOME = self.welcome_var.get()
+        core.FOLLOW = self.follow_var.get()
+        core.GIFT = self.gift_var.get()
+        core.IDLE_CHAT = self.idle_var.get()
+        # Simpan opsi UI untuk dipakai worker (widget Tk tidak boleh dibaca dari thread lain)
+        self.host_user = user.lower()
+        self.ai_auto = bool(self.ai_auto_var.get())
+        self.agent_model = self.agent_var.get()
+        self.game_choice = self.game_var.get()
+        self.stop_event = threading.Event()
+        self.start_btn.config(state="disabled")
+        self.stop_btn.config(state="normal")
+        self.status.set(f"Menyambung ke LIVE @{user} ...")
+        self.ui_q.put(("signal", "#eab308", "menyambung..."))
+        self.worker = threading.Thread(target=self._run, args=(user,), daemon=True)
+        self.worker.start()
+
+    def stop(self):
+        if self.stop_event:
+            self.stop_event.set()
+            self.status.set("Menghentikan...")
+
+    # ---------- RTMP lokal di PC (generate_rtmp.py, pengganti stblive / stblive end) ----------
+    def rtmp_live_start(self):
+        """Tombol Buat RTMP: generate stream key baru di PC + salin URL lengkap."""
+        if self._rtmp_busy:
+            return
+        self._rtmp_busy = True
+        self.rtmp_btn.config(state="disabled")
+        self.end_btn.config(state="disabled")
+        self.rtmp_status_var.set("membuat RTMP di PC ...")
+        self.rtmp_status_label.configure(fg=MUTED)
+        threading.Thread(target=self._rtmp_live_start_worker, daemon=True).start()
+
+    def rtmp_live_end(self):
+        """Tombol End Live: unpublish RTMP, tutup room lewat API, arsipkan key."""
+        if self._rtmp_busy:
+            return
+        self._rtmp_busy = True
+        self.rtmp_btn.config(state="disabled")
+        self.end_btn.config(state="disabled")
+        self.rtmp_status_var.set("menutup live ...")
+        self.rtmp_status_label.configure(fg=MUTED)
+        threading.Thread(target=self._rtmp_live_end_worker, daemon=True).start()
+
+    def open_rtmp_menu(self):
+        """Buka jendela Menu RTMP (pengaturan generator di PC, pengganti menu CLI)."""
+        win = self._rtmp_menu
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    win.focus_set()
+                    return
+            except Exception:
+                pass
+        self._rtmp_menu = RtmpMenu(self)
+
+    def _save_ai_server(self):
+        """Simpan Server AI (URL 9router + key + model Agent) ke ai_server.json."""
+        base = self.ai_base_var.get().strip()
+        key = self.ai_key_var.get().strip()
+        model = self.agent_var.get().strip() or AI_MODEL
+        if not base:
+            self.ai_status_var.set("URL AI tidak boleh kosong")
+            return
+        try:
+            save_ai_file(base, key, model)
+            apply_ai_settings(base, key, model)
+        except Exception as exc:
+            self.ai_status_var.set(f"Gagal simpan AI: {exc}")
+            self.ui_q.put(("log", "error", f"[ai] gagal simpan server AI: {exc}"))
+            return
+        self.agent_var.set(model)
+        self.ai_status_var.set(f"URL aktif: {base}" if key
+                               else "tersimpan tanpa API key - AI nonaktif")
+        self.ui_q.put(("log", "info",
+                       f"[ai] Server AI disimpan: {base} (model {model}) "
+                       f"-> {ai_config_path()}"))
+
+    def _test_ai_server(self):
+        """Tes endpoint 9router (GET /models) di thread terpisah."""
+        base = self.ai_base_var.get().strip()
+        key = self.ai_key_var.get().strip()
+        if not base:
+            self.ai_status_var.set("isi URL AI dulu")
+            return
+        self.ai_status_var.set("mengetes 9router ...")
+        threading.Thread(target=self._test_ai_worker, args=(base, key),
+                         daemon=True).start()
+
+    def _test_ai_worker(self, base, key):
+        try:
+            req = urllib.request.Request(
+                base.rstrip("/") + "/models",
+                headers={"Authorization": f"Bearer {key}",
+                         "User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            count = len(data.get("data") or []) if isinstance(data, dict) else 0
+            self.ui_q.put(("ai_status", "ok", f"Tes OK: {count} model di {base}"))
+            self.ui_q.put(("log", "info", f"[ai] Tes 9router OK: {count} model ({base})"))
+        except Exception as exc:
+            self.ui_q.put(("ai_status", "err", f"Tes gagal: {exc}"))
+            self.ui_q.put(("log", "error", f"[ai] Tes 9router gagal: {exc}"))
+
+    def start_tiktok_login(self):
+        """Tombol Login TikTok: buka browser login, tangkap cookies otomatis."""
+        if self._rtmp_busy:
+            self.ui_q.put(("log", "info", "[login] RTMP/login lain masih diproses."))
+            return
+        self._rtmp_busy = True
+        self.rtmp_btn.config(state="disabled")
+        self.end_btn.config(state="disabled")
+        self.login_btn.config(state="disabled")
+        dlg = self._rtmp_menu
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists():
+                    dlg.login_btn.config(state="disabled")
+                    dlg._set_status("membuka browser login TikTok ...", "busy")
+            except Exception:
+                pass
+        self.rtmp_status_var.set("membuka browser login TikTok ...")
+        self.rtmp_status_label.configure(fg=MUTED)
+        threading.Thread(target=self._tiktok_login_worker, daemon=True).start()
+
+    def _tiktok_login_worker(self):
+        """Buka Chrome/Edge profil khusus ke halaman login TikTok, tunggu
+        sessionid/sid_tt lewat CDP, lalu simpan sebagai cookies.txt PC."""
+        proc = None
+        port = None
+        try:
+            exe = _find_chromium_browser()
+            if not exe:
+                raise RuntimeError("browser Edge/Chrome tidak ditemukan untuk login TikTok")
+            if rtmpgen is None:
+                raise RuntimeError("modul generate_rtmp.py tidak termuat")
+            try:
+                from websockets.sync.client import connect as ws_connect
+            except Exception as exc:
+                raise RuntimeError(f"websockets sync tidak tersedia: {exc}")
+            port = _free_local_port()
+            profile = os.path.join(tempfile.gettempdir(), "rtmpgen-tiktok-login")
+            os.makedirs(profile, exist_ok=True)
+            self.ui_q.put(("log", "info",
+                           "[login] membuka browser login TikTok - silakan login di jendela browser ..."))
+            proc = subprocess.Popen(
+                [exe, f"--remote-debugging-port={port}",
+                 "--remote-debugging-address=127.0.0.1",
+                 f"--user-data-dir={profile}", "--no-first-run",
+                 "--no-default-browser-check", "--start-maximized",
+                 TIKTOK_LOGIN_URL],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+            self._login_proc = proc
+            self._login_port = port
+            ws_url = None
+            deadline = time.time() + 60
+            while time.time() < deadline:
+                try:
+                    with urllib.request.urlopen(
+                            f"http://127.0.0.1:{port}/json/list", timeout=3) as resp:
+                        targets = json.loads(resp.read().decode("utf-8", "replace"))
+                    for target in targets or []:
+                        if target.get("type") == "page" and target.get("webSocketDebuggerUrl"):
+                            ws_url = target["webSocketDebuggerUrl"]
+                            break
+                    if ws_url:
+                        break
+                except Exception:
+                    pass
+                time.sleep(1)
+            if not ws_url:
+                raise RuntimeError("gagal terhubung ke browser (CDP tidak merespons)")
+
+            cookies_str = ""
+            closed_by_user = False
+            deadline = time.time() + LOGIN_TIMEOUT_SEC
+            call_id = 0
+            try:
+                with ws_connect(ws_url, max_size=16 * 1024 * 1024) as ws:
+                    def call(method):
+                        nonlocal call_id
+                        call_id += 1
+                        my_id = call_id
+                        ws.send(json.dumps({"id": my_id, "method": method}))
+                        while True:
+                            msg = json.loads(ws.recv())
+                            if msg.get("id") == my_id:
+                                return msg.get("result") or {}
+
+                    try:
+                        call("Network.enable")
+                    except Exception:
+                        pass
+                    while time.time() < deadline:
+                        try:
+                            result = call("Network.getAllCookies")
+                            jar_cookies = result.get("cookies")
+                            if jar_cookies is None:
+                                jar_cookies = (call("Storage.getCookies") or {}).get("cookies") or []
+                        except Exception:
+                            closed_by_user = True
+                            break
+                        jar = {}
+                        for cookie in jar_cookies or []:
+                            domain = str(cookie.get("domain") or "")
+                            if "tiktok.com" in domain and cookie.get("name"):
+                                jar[str(cookie["name"])] = str(cookie.get("value") or "")
+                        if any(jar.get(name) for name in ("sessionid", "sessionid_ss", "sid_tt")):
+                            cookies_str = "; ".join(f"{name}={value}" for name, value in jar.items())
+                            break
+                        time.sleep(2)
+            except Exception as exc:
+                if not cookies_str:
+                    raise RuntimeError(f"CDP terputus: {exc}")
+
+            if not cookies_str:
+                if closed_by_user:
+                    self.ui_q.put(("log", "info",
+                                   "[login] Browser ditutup - login dibatalkan. "
+                                   "Cookie lama tidak diubah."))
+                    self.ui_q.put(("login_done", "err", "Login TikTok dibatalkan"))
+                else:
+                    wait = (f"{LOGIN_TIMEOUT_SEC // 60} menit" if LOGIN_TIMEOUT_SEC >= 60
+                            else f"{LOGIN_TIMEOUT_SEC} detik")
+                    self.ui_q.put(("log", "error",
+                                   f"[login] Waktu tunggu login habis ({wait}). Coba lagi."))
+                    self.ui_q.put(("login_done", "err", "Login TikTok timeout"))
+                return
+
+            self.ui_q.put(("log", "info",
+                           "[login] Session TikTok terdeteksi, memvalidasi cookies ..."))
+            path = rtmp_file("cookies.txt")
+            try:
+                fresh = rtmpgen.renew_cookies(cookies_str, path, False)
+            except Exception as exc:
+                raise RuntimeError(f"cookies dari browser belum valid: {exc}")
+            final_cookies = fresh or cookies_str
+            os.makedirs(rtmp_pc_dir(), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(final_cookies)
+            cfg = rtmp_load_cfg()
+            cfg["cookies"] = "cookies.txt"
+            rtmp_save_cfg_file(cfg)
+            self.ui_q.put(("log", "say",
+                           f"[login] Login TikTok OK - cookies tersimpan ke {path} "
+                           f"({len(final_cookies)} char)."))
+            self.ui_q.put(("login_done", "ok",
+                           f"Login TikTok OK ({len(final_cookies)} char)"))
+        except Exception as exc:
+            self.ui_q.put(("log", "error", f"[login] Login TikTok gagal: {exc}"))
+            self.ui_q.put(("login_done", "err", "Login TikTok gagal"))
+        finally:
+            if proc is not None and proc.poll() is None:
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+            _kill_login_browser(port)
+            self._login_proc = None
+            self._login_port = None
+
+    def _rtmp_live_start_worker(self):
+        try:
+            self.ui_q.put(("log", "info", "[rtmp] membaca config.json PC ..."))
+            if rtmpgen is None:
+                raise RuntimeError("modul generate_rtmp.py tidak termuat")
+            cfg, _cookies_path, cookies = rtmp_load_cookies_fresh()
+            output_path = rtmp_file(cfg.get("output", "last_stream.json"))
+            gen_args = types.SimpleNamespace(
+                server=None,
+                region=str(cfg.get("region", "")),
+                title=str(cfg.get("title", "")),
+                topic=str(cfg.get("topic", "chat_interview")),
+                hashtag=None,
+                game_tag=str(cfg.get("game_tag", "0")),
+                replay=bool(cfg.get("replay")),
+                close_room=bool(cfg.get("close_room")),
+                mature=bool(cfg.get("mature")),
+            )
+            self.ui_q.put(("log", "info", "[rtmp] generate stream key di PC ..."))
+            result = rtmpgen.create_stream(gen_args, cookies, False)
+            if not result.get("streamKey") or not result.get("fullRtmpUrl"):
+                raise RuntimeError("hasil generate tidak berisi streamKey/fullRtmpUrl")
+            try:
+                os.makedirs(rtmp_pc_dir(), exist_ok=True)
+                with open(output_path, "w", encoding="utf-8") as fh:
+                    json.dump(result, fh, indent=2, ensure_ascii=False)
+            except Exception as exc:
+                self.ui_q.put(("log", "info", f"[rtmp] gagal simpan hasil: {exc}"))
+            url = str(result.get("fullRtmpUrl") or "")
+            if set_clipboard_text(url):
+                self.ui_q.put(("clipboard", "", "[rtmp] URL lengkap sudah disalin ke clipboard."))
+            else:
+                self.ui_q.put(("clipboard", url,
+                               "[rtmp] clip.exe gagal; URL disalin lewat clipboard aplikasi."))
+            self.ui_q.put(("log", "say", f"[rtmp] SERVER: {result.get('baseUrl', '')}"))
+            self.ui_q.put(("log", "info",
+                           "[rtmp] Tempel URL lengkap di OBS -> Settings -> Stream -> Server; "
+                           "Stream Key KOSONGKAN."))
+            if result.get("shareUrl"):
+                self.ui_q.put(("log", "info", f"[rtmp] Share: {result['shareUrl']}"))
+            self.ui_q.put(("rtmp_status", "ok", "RTMP siap - URL disalin ke clipboard"))
+        except Exception as exc:
+            self.ui_q.put(("log", "error", f"[rtmp] Buat RTMP gagal: {exc}"))
+            self.ui_q.put(("rtmp_status", "err", "Gagal buat RTMP"))
+        finally:
+            self.ui_q.put(("rtmp_done", "", ""))
+
+    def _rtmp_live_end_worker(self):
+        try:
+            try:
+                chk = subprocess.run(
+                    ["tasklist", "/FI", "IMAGENAME eq obs64.exe", "/NH"],
+                    capture_output=True, text=True, timeout=10, **_hidden_kwargs(),
+                )
+                if "obs64.exe" in (chk.stdout or "").lower():
+                    self.ui_q.put(("log", "info",
+                                   "[rtmp] OBS masih terbuka - pastikan sudah Stop Streaming."))
+            except Exception:
+                pass
+            last = None
+            last_path = rtmp_file("last_stream.json")
+            try:
+                with open(last_path, encoding="utf-8") as fh:
+                    last = json.load(fh)
+            except Exception:
+                last = None
+            url = str((last or {}).get("fullRtmpUrl") or "")
+            ffmpeg = shutil.which("ffmpeg")
+            if ffmpeg and url:
+                self.ui_q.put(("log", "info", "[rtmp] mengirim unpublish RTMP ..."))
+                cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-f", "lavfi",
+                       "-i", "color=c=black:size=360x640:rate=15", "-c:v", "libx264",
+                       "-preset", "ultrafast", "-b:v", "300k", "-pix_fmt", "yuv420p",
+                       "-g", "15", "-an", "-t", "2", "-f", "flv", url]
+                try:
+                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                                       **_hidden_kwargs())
+                    if r.returncode == 0:
+                        self.ui_q.put(("log", "info", "[rtmp] Unpublish RTMP OK."))
+                    else:
+                        self.ui_q.put(("log", "info",
+                                       f"[rtmp] Unpublish RTMP ditolak server (exit {r.returncode}), "
+                                       "lanjut finish API."))
+                except subprocess.TimeoutExpired:
+                    self.ui_q.put(("log", "info", "[rtmp] Unpublish RTMP timeout, lanjut finish API."))
+            self.ui_q.put(("log", "info", "[rtmp] menutup room di TikTok lewat API ..."))
+            finish_ok = False
+            if rtmpgen is None:
+                self.ui_q.put(("log", "info",
+                               "[rtmp] modul generate_rtmp tidak termuat, finish API dilewati."))
+            else:
+                cookies = None
+                try:
+                    _cfg, _path, cookies = rtmp_load_cookies_fresh()
+                except Exception as exc:
+                    self.ui_q.put(("log", "info",
+                                   f"[rtmp] renew cookies gagal ({exc}), pakai cookies lama."))
+                    try:
+                        cookies = rtmpgen.load_cookies(
+                            rtmp_file(rtmp_load_cfg().get("cookies", "cookies.txt")))
+                    except Exception:
+                        cookies = None
+                if cookies:
+                    room_id = ""
+                    match = re.search(r"/share/live/(\d+)", (last or {}).get("shareUrl") or "")
+                    if match:
+                        room_id = match.group(1)
+                    try:
+                        finish_ok = bool(rtmpgen.end_stream(cookies, False, room_id or None))
+                    except Exception as exc:
+                        self.ui_q.put(("log", "info", f"[rtmp] finish API error: {exc}"))
+                    self.ui_q.put(("log", "info",
+                                   f"[rtmp] finish room: {'OK' if finish_ok else 'GAGAL'}"))
+                else:
+                    self.ui_q.put(("log", "info", "[rtmp] cookies tidak tersedia, finish dilewati."))
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            try:
+                if os.path.isfile(last_path):
+                    os.replace(last_path, rtmp_file(f"old-last_stream.json.{stamp}"))
+            except Exception:
+                pass
+            set_clipboard_text("")
+            self.ui_q.put(("clipboard", "", "[rtmp] Key lama dinonaktifkan dan clipboard dikosongkan."))
+            self.ui_q.put(("log", "info", "[rtmp] Ingat: kosongkan juga Server/Stream Key di OBS."))
+            self.ui_q.put(("rtmp_status", "ok" if finish_ok else "err",
+                           "Live berakhir - key lama nonaktif" if finish_ok
+                           else "End live selesai dengan peringatan"))
+        except Exception as exc:
+            self.ui_q.put(("log", "error", f"[rtmp] End Live gagal: {exc}"))
+            self.ui_q.put(("rtmp_status", "err", "Gagal end live"))
+        finally:
+            self.ui_q.put(("rtmp_done", "", ""))
+
+    def on_close(self):
+        self.stop()
+        self.video.stop()
+        self.root.destroy()
+
+    # ---------- worker ----------
+    def _run(self, user):
+        old_stdout = sys.stdout
+        sys.stdout = QueueWriter(self.ui_q)
+        try:
+            asyncio.run(self._session(user))
+        except Exception as exc:
+            self.ui_q.put(("log", "error", f"[error] {exc}"))
+        finally:
+            sys.stdout = old_stdout
+            self.ui_q.put(("stop", "", ""))
+
+    async def _session(self, username):
+        persona = core.Persona()
+
+        memory_file = os.path.join(tempfile.gettempdir(), "peyx_tts_seen.json")
+        keep_for = max(86400, core.WELCOME_WINDOW)  # 24 jam: untuk "welcome back"
+        comment_ttl = 900  # 15 menit: komentar sama (user+teks) tidak dibaca ulang
+        now = time.time()
+        try:
+            with open(memory_file, encoding="utf-8") as fh:
+                recent = {tuple(k.split("\x1f")): v for k, v in json.load(fh).items()
+                          if now - v < keep_for}
+        except Exception:
+            recent = {}
+
+        def remember(key):
+            stamp = time.time()
+            recent[key] = stamp
+            # Simpan join (24 jam) + komentar yang belum kedaluwarsa (15 menit),
+            # supaya replay saat reconnect / restart app tidak membacakan komentar lama.
+            try:
+                if len(recent) > 800:
+                    for old in [k for k, v in recent.items()
+                                if k and k[0] == "comment" and stamp - v >= comment_ttl]:
+                        recent.pop(old, None)
+                persistent = {
+                    k: v for k, v in recent.items()
+                    if k and (k[0] == "join" or (k[0] == "comment" and stamp - v < comment_ttl))
+                }
+                with open(memory_file, "w", encoding="utf-8") as fh:
+                    json.dump({"\x1f".join(k): v for k, v in persistent.items()}, fh)
+            except Exception:
+                pass
+
+        like_scores = {}
+        gift_scores = {}
+        gift_top = []
+        like_top = []
+
+        q = core.TTSQueue()
+        self.tts_queue = q
+        self.session_loop = asyncio.get_running_loop()
+        tts_task = asyncio.create_task(core.speaker(q))
+        idle_task = asyncio.create_task(core.idle_talker(q, persona))
+        client = TikTokLiveClient(unique_id=username)
+
+        # status sambungan dipakai watchdog + loop reconnect
+        state = {"connected": False, "ever_connected": False,
+                 "last_packet": time.monotonic()}
+
+        @client.on(ConnectEvent)
+        async def on_connect(_: ConnectEvent) -> None:
+            state["connected"] = True
+            state["ever_connected"] = True
+            state["last_packet"] = time.monotonic()
+            self.ui_q.put(("signal", "#22c55e", "LIVE ONLINE - tersambung"))
+            self.ui_q.put(("status", "", f"Tersambung ke LIVE @{username}"))
+            self.ui_q.put(("chat", "system", f"Tersambung ke LIVE @{username}"))
+            start = await asyncio.to_thread(get_live_start_epoch, username)
+            self.ui_q.put(("live_start", str(start or int(time.time())), ""))
+            try:
+                stats = await asyncio.to_thread(fetch_live_stats, username)
+                if stats:
+                    self.ui_q.put(("viewers", "",
+                        f"Nonton: {stats['current']} | Total masuk: {stats['total']}"))
+            except Exception:
+                pass
+
+        @client.on(DisconnectEvent)
+        async def on_disconnect(_: DisconnectEvent) -> None:
+            state["connected"] = False
+            self.ui_q.put(("signal", "#ef4444", "TERPUTUS - menyambung ulang..."))
+            self.ui_q.put(("status", "", "Terputus dari LIVE, menyambung ulang..."))
+            self.ui_q.put(("chat", "system", "Terputus dari LIVE"))
+
+        @client.on(JoinEvent)
+        async def on_join(event: JoinEvent) -> None:
+            if not core.WELCOME:
+                return
+            n = getattr(event.user, "nickname", None) or getattr(event.user, "unique_id", "kak")
+            uid = getattr(event.user, "unique_id", n)
+            key = ("join", uid)
+            last = recent.get(key, 0)
+            if time.time() - last < 60:
+                self.ui_q.put(("log", "info", f"[lewat] {n}: baru saja disapa"))
+                return  # baru saja disapa, jangan ulang
+            remember(key)
+            if last:
+                self.ui_q.put(("log", "say", f"[kembali] {n}"))
+                await q.put((persona.returning(n), "join"), high=True)
+            else:
+                self.ui_q.put(("log", "say", f"[join] {n}"))
+                await q.put((persona.welcome(n), "join"), high=True)
+
+        @client.on(FollowEvent)
+        async def on_follow(event: FollowEvent) -> None:
+            if not core.FOLLOW:
+                return
+            n = getattr(event.user, "nickname", None) or getattr(event.user, "unique_id", "kak")
+            self.ui_q.put(("chat", "follow", f"+ {n} follow"))
+            self.ui_q.put(("alert", "", f"{n} follow!"))
+            await q.put((persona.follow(n), "follow"), high=True)
+
+        @client.on(GiftEvent)
+        async def on_gift(event: GiftEvent) -> None:
+            if not core.GIFT:
+                return
+            n = getattr(event.user, "nickname", None) or getattr(event.user, "unique_id", "kak")
+            g = getattr(getattr(event, "gift", None), "name", None)
+            if g and not getattr(event, "streaking", False):
+                self.ui_q.put(("chat", "gift", f"* {n} kirim {g}"))
+                self.ui_q.put(("alert", "", f"{n} kirim {g}!"))
+                diamonds = int(getattr(event, "diamond_count", 0) or
+                               getattr(getattr(event, "gift", None), "diamond_count", 0) or 0)
+                diamonds = max(diamonds, 1) * int(getattr(event, "repeat_count", 1) or 1)
+                gift_scores[n] = gift_scores.get(n, 0) + diamonds
+                best_gift = sorted(gift_scores.items(), key=lambda kv: -kv[1])[:3]
+                gift_top = [{"rank": i + 1, "name": k, "score": v}
+                            for i, (k, v) in enumerate(best_gift)]
+                self.ui_q.put(("leaders", "gift", "Top Gift: " + " · ".join(
+                    f"{x['rank']}. {x['name']} {x['score']}" for x in gift_top)))
+                await q.put((persona.gift(n, g), "gift"), high=True)
+
+        @client.on(ShareEvent)
+        async def on_share(event: ShareEvent) -> None:
+            n = getattr(event.user, "nickname", None) or getattr(event.user, "unique_id", "kak")
+            self.ui_q.put(("chat", "share", f">> {n} share live"))
+            await q.put((persona.share(n), "share"), high=True)
+
+        @client.on(RoomUserSeqEvent)
+        async def on_viewers(event: RoomUserSeqEvent) -> None:
+            nonlocal gift_top
+            # total = penonton saat ini, total_user = kumulatif yang pernah masuk
+            current = getattr(event, "total", 0)
+            cumulative = getattr(event, "total_user", 0)
+            self.ui_q.put(("log", "info",
+                f"[seq] total={current} total_user={cumulative} "
+                f"popularity={getattr(event, 'popularity', 0)} anonymous={getattr(event, 'anonymous', 0)}"))
+            self.ui_q.put(("viewers", "", f"Nonton: {current} | Total masuk: {cumulative}"))
+
+
+        @client.on(LikeEvent)
+        async def on_like(event: LikeEvent) -> None:
+            nonlocal like_top
+            count = int(getattr(event, "count", 1) or 1)
+            u = getattr(event, "user", None)
+            nm = getattr(u, "nickname", None) or getattr(u, "unique_id", "") if u else ""
+            self.ui_q.put(("chat", "like", f"<3 {nm} +{count} like" if nm else f"<3 +{count} like"))
+            if nm:
+                like_scores[nm] = like_scores.get(nm, 0) + count
+                best = sorted(like_scores.items(), key=lambda kv: -kv[1])[:3]
+                self.ui_q.put(("leaders", "like", "Top Like: " + " · ".join(
+                    f"{i + 1}. {k} {v}" for i, (k, v) in enumerate(best))))
+                like_top = [{"name": k, "score": v} for k, v in best]
+            line = persona.like(count, nm or "kak")
+            if line:
+                await q.put((line, "like"), high=True)
+
+        @client.on(CommentEvent)
+        async def on_comment(event: CommentEvent) -> None:
+            global GAME_OVERRIDE
+            try:
+                n = getattr(event.user, "nickname", None) or getattr(event.user, "unique_id", "kak")
+                uid = str(getattr(event.user, "unique_id", n) or n)
+                raw = str(getattr(event, "content", None) or getattr(event, "comment", "") or "")
+                t = core.clean_text(raw)
+                if not t:
+                    # komentar tanpa teks bersih (mis. hanya emoji/tautan) tetap ditampilkan
+                    if raw.strip():
+                        self.ui_q.put(("chat", "comment", f"{n}: {raw.strip()}"))
+                    return
+                key = ("comment", uid, t.lower())
+                if time.time() - recent.get(key, 0) < comment_ttl:
+                    self.ui_q.put(("log", "info", f"[lewat] {n}: komentar sudah dibaca"))
+                    return
+                remember(key)
+                if self.host_user and uid.lower() == self.host_user:
+                    # balasan manual host (diketik dari HP / LIVE Studio) -> dibacakan
+                    self.ui_q.put(("chat", "host", f"(kamu) {t}"))
+                    await q.put((t, "host"), high=True)
+                    return
+                # Tampilkan dan bacakan dulu: jangan biarkan terjemahan/AI menahan komentar.
+                self.ui_q.put(("chat", "comment", f"{n}: {t}"))
+                await q.put((f"{n}: {t}", "komen"), high=True)
+                text_for_ai = t
+                if needs_translation(t):
+                    tr = await asyncio.to_thread(translate_to_id, t, self.agent_model)
+                    if tr:
+                        self.ui_q.put(("chat", "system", f"(terjemahan) {n}: {tr}"))
+                        text_for_ai = tr
+                if not self.ai_auto:
+                    return
+                if core.is_question(text_for_ai):
+                    self.ui_q.put(("chat", "question", f"? {n}: {text_for_ai}"))
+                    return
+                GAME_OVERRIDE = "" if self.game_choice == "Auto" else self.game_choice
+                answer = await asyncio.to_thread(ai_answer, text_for_ai, n, self.agent_model)
+                if answer:
+                    await q.put((answer, "ai"))
+            except Exception as exc:
+                self.ui_q.put(("log", "error", f"[komentar gagal] {exc}"))
+
+        @client.on(WebsocketResponseEvent)
+        async def on_packet(_: WebsocketResponseEvent) -> None:
+            # Tandai bahwa socket masih hidup (dipakai watchdog).
+            state["last_packet"] = time.monotonic()
+
+        async def viewer_stats_loop():
+            """Polling jumlah & total penonton dari API web TikTok.
+
+            RoomUserSeqEvent jarang dikirim TikTok lewat websocket, jadi angka
+            penonton diambil berkala (awal ~langsung, lalu tiap 10 detik).
+            """
+            last_text = None
+            while not self.stop_event.is_set():
+                try:
+                    stats = await asyncio.to_thread(fetch_live_stats, username)
+                except Exception:
+                    stats = None
+                if stats and not self.stop_event.is_set():
+                    text = f"Nonton: {stats['current']} | Total masuk: {stats['total']}"
+                    if text != last_text:
+                        last_text = text
+                        self.ui_q.put(("viewers", "", text))
+                elif not stats and last_text is not None and not self.stop_event.is_set():
+                    last_text = None
+                    self.ui_q.put(("viewers", "", ""))
+                for _ in range(20):  # ~10 detik, tetap cepat berhenti
+                    if self.stop_event.is_set():
+                        break
+                    await asyncio.sleep(0.5)
+
+        async def watchdog():
+            idle_limit = 120  # detik tanpa satu pun paket dari TikTok -> anggap sambungan mati
+            while not self.stop_event.is_set():
+                await asyncio.sleep(0.5)
+                if not state["connected"]:
+                    continue
+                transport_down = not getattr(client, "connected", True)
+                idle_for = time.monotonic() - state["last_packet"]
+                if transport_down or idle_for > idle_limit:
+                    why = ("koneksi transport putus" if transport_down
+                           else f"tidak ada data dari TikTok {int(idle_for)} detik")
+                    self.ui_q.put(("log", "info", f"[watchdog] {why}, menyambung ulang..."))
+                    state["connected"] = False
+                    state["last_packet"] = time.monotonic()
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+            # Tombol Berhenti ditekan: putus berulang supaya connect() yang
+            # sedang berjalan (fetch room / handshake) ikut berhenti.
+            while True:
+                try:
+                    await client.disconnect()
+                except Exception:
+                    pass
+                await asyncio.sleep(0.5)
+
+        watch_task = asyncio.create_task(watchdog())
+        stats_task = asyncio.create_task(viewer_stats_loop())
+        try:
+            # Selalu sambung ulang: termasuk saat connect() selesai dengan normal
+            # (TikTok menutup websocket / live jeda sebentar / live dimulai lagi).
+            delay = 5
+            failures = 0
+            while not self.stop_event.is_set():
+                state["connected"] = False
+                state["ever_connected"] = False
+                state["last_packet"] = time.monotonic()
+                try:
+                    if failures == 0:
+                        self.ui_q.put(("signal", "#eab308", "menyambung..."))
+                        self.ui_q.put(("status", "", f"Menyambung ke LIVE @{username} ..."))
+                    else:
+                        self.ui_q.put(("signal", "#eab308", "menyambung ulang..."))
+                    await client.connect()
+                    if self.stop_event.is_set():
+                        break
+                    # connect() selesai tanpa error = websocket ditutup TikTok
+                    self.ui_q.put(("log", "info", "[koneksi] sambungan ditutup, menyambung ulang..."))
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    failures += 1
+                    short = (str(exc).splitlines()[0] if str(exc) else type(exc).__name__)[:200]
+                    if failures == 1 or failures % 5 == 0:
+                        self.ui_q.put(("log", "info",
+                                       f"[retry {failures}] gagal tersambung ({short})"))
+                    self.ui_q.put(("signal", "#eab308", "menyambung ulang..."))
+                    self.ui_q.put(("status", "", "Gagal tersambung, mencoba lagi..."))
+                finally:
+                    state["connected"] = False
+                    try:
+                        await client.disconnect()
+                    except Exception:
+                        pass
+                if self.stop_event.is_set():
+                    break
+                if state["ever_connected"]:
+                    failures = 0
+                    delay = 5
+                    wait = 3
+                else:
+                    wait = delay
+                    delay = min(delay * 2, 30)
+                end = time.monotonic() + wait
+                while not self.stop_event.is_set() and time.monotonic() < end:
+                    await asyncio.sleep(0.25)
+        finally:
+            for task in (tts_task, idle_task, watch_task, stats_task):
+                task.cancel()
+
+
+class RtmpMenu(tk.Toplevel):
+    """Menu RTMP: pengaturan generator RTMP di PC (pengganti menu CLI `rtmpgen`).
+
+    Server & proses generate berjalan lokal di PC (generate_rtmp.py); jendela
+    ini membaca/menulis config.json di folder rtmp-pc tanpa lewat STB.
+    """
+
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.title("Menu RTMP - RTMP Generator (PC)")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = min(650, sw - 50), min(700, sh - 90)
+        self.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(12, (sh - h) // 2)}")
+        self.minsize(560, 580)
+        self.configure(bg=BG)
+        set_dark_titlebar(self)
+        self.q = queue.Queue()
+        self.cfg = dict(RTMP_DEFAULT_CFG)
+        self.cookie_files = []
+        self.games = []            # [(gid, name), ...] dari internet (menu.fetch_games)
+        self.game_choices = []     # [(gid, label), ...] untuk dropdown
+        self._games_loading = False
+        self.loading = True
+        self._closing = False
+        self._build()
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.after(80, self._pump)
+        self.after(30, self._load_state)
+
+    def _build(self):
+        frm = tk.Frame(self, bg=BG)
+        frm.pack(fill="both", expand=True, padx=12, pady=8)
+
+        head = tk.Frame(frm, bg=BG)
+        head.pack(fill="x", pady=(0, 2))
+        tk.Label(head, text="Menu RTMP", bg=BG, fg=FG,
+                 font=("Segoe UI", 14, "bold")).pack(side="left")
+        self.status_var = tk.StringVar(value="memuat konfigurasi ...")
+        self.status_label = tk.Label(head, textvariable=self.status_var, bg=BG,
+                                     fg=MUTED, font=("Segoe UI", 8), anchor="e")
+        self.status_label.pack(side="right")
+        tk.Label(frm, text="Generator RTMP berjalan di PC ini (tanpa STB) - config di folder rtmp-pc.",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 8), anchor="w").pack(fill="x")
+
+        card = tk.Frame(frm, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        card.pack(fill="x", pady=(6, 4))
+        body = tk.Frame(card, bg=CARD)
+        body.pack(fill="x", padx=12, pady=8)
+        body.columnconfigure(1, weight=1)
+
+        def lbl(row, text):
+            tk.Label(body, text=text, bg=CARD, fg=MUTED, font=("Segoe UI", 8),
+                     anchor="w").grid(row=row, column=0, sticky="w", padx=(0, 8), pady=2)
+
+        lbl(0, "Judul")
+        self.title_var = tk.StringVar(value="")
+        title_entry = ttk.Entry(body, textvariable=self.title_var)
+        title_entry.grid(row=0, column=1, sticky="ew", pady=2)
+        title_entry.bind("<Return>", lambda _e: self._save_title())
+        ttk.Button(body, text="Simpan", style="Small.TButton",
+                   command=self._save_title).grid(row=0, column=2, padx=(6, 0), pady=2)
+
+        lbl(1, "Region")
+        self.region_var = tk.StringVar()
+        self.region_box = ttk.Combobox(
+            body, state="readonly", textvariable=self.region_var,
+            values=["Auto (kosong)"] + RTMP_REGIONS[1:])
+        self.region_box.grid(row=1, column=1, sticky="ew", pady=2)
+        self.region_box.bind("<<ComboboxSelected>>", self._on_region)
+        self.region_hint = tk.Label(body, text="", bg=CARD, fg=MUTED, font=("Segoe UI", 8))
+        self.region_hint.grid(row=1, column=2, sticky="w", padx=(6, 0))
+
+        lbl(2, "Topik")
+        self.topic_var = tk.StringVar()
+        self.topic_box = ttk.Combobox(
+            body, state="readonly", textvariable=self.topic_var, values=RTMP_TOPICS)
+        self.topic_box.grid(row=2, column=1, sticky="ew", pady=2)
+        self.topic_box.bind("<<ComboboxSelected>>", self._on_topic)
+
+        lbl(3, "Game")
+        self.game_var = tk.StringVar()
+        self.game_box = ttk.Combobox(body, state="readonly",
+                                     textvariable=self.game_var, values=[])
+        self.game_box.grid(row=3, column=1, sticky="ew", pady=2)
+        self.game_box.bind("<<ComboboxSelected>>", self._on_game)
+        self.game_reload_btn = ttk.Button(
+            body, text="\u21bb Muat game", style="Small.TButton",
+            command=lambda: self._load_games(force=True))
+        self.game_reload_btn.grid(row=3, column=2, sticky="w", padx=(6, 0), pady=2)
+
+        flags = tk.Frame(body, bg=CARD)
+        flags.grid(row=4, column=0, columnspan=3, sticky="w", pady=(4, 2))
+        self.replay_var = tk.BooleanVar(value=False)
+        self.close_var = tk.BooleanVar(value=True)
+        self.mature_var = tk.BooleanVar(value=False)
+        for text, var, key in (
+            ("Replay", self.replay_var, "replay"),
+            ("Close room", self.close_var, "close_room"),
+            ("Age restricted", self.mature_var, "mature"),
+        ):
+            ttk.Checkbutton(flags, text=text, variable=var,
+                            command=lambda k=key, v=var: self._save_flag(k, v.get())
+                            ).pack(side="left", padx=(0, 12))
+
+        lbl(5, "Cookies")
+        self.cookie_var = tk.StringVar()
+        self.cookie_box = ttk.Combobox(body, state="readonly",
+                                       textvariable=self.cookie_var, values=[])
+        self.cookie_box.grid(row=5, column=1, sticky="ew", pady=2)
+        self.cookie_box.bind("<<ComboboxSelected>>", self._on_cookie)
+        self.cookie_status_var = tk.StringVar(value="")
+        self.cookie_status_label = tk.Label(
+            body, textvariable=self.cookie_status_var, bg=CARD, fg=MUTED,
+            font=("Segoe UI", 8), anchor="w", justify="left")
+        self.cookie_status_label.grid(row=6, column=1, columnspan=2, sticky="w")
+
+        lbl(7, "Cookie baru")
+        self.cookie_text_var = tk.StringVar()
+        self.cookie_entry = ttk.Entry(body, textvariable=self.cookie_text_var)
+        self.cookie_entry.grid(row=7, column=1, sticky="ew", pady=2)
+        cbtns = tk.Frame(body, bg=CARD)
+        cbtns.grid(row=7, column=2, sticky="w", padx=(6, 0), pady=2)
+        ttk.Button(cbtns, text="Paste", style="Small.TButton",
+                   command=self._paste_cookie).pack(side="left")
+        ttk.Button(cbtns, text="Simpan", style="Small.TButton",
+                   command=self._save_cookie_text).pack(side="left", padx=(4, 0))
+        self.login_btn = ttk.Button(cbtns, text="Login TikTok", style="Small.TButton",
+                                    command=self._login_tiktok)
+        self.login_btn.pack(side="left", padx=(4, 0))
+
+        lbl(8, "Output")
+        self.output_var = tk.StringVar()
+        out_entry = ttk.Entry(body, textvariable=self.output_var)
+        out_entry.grid(row=8, column=1, sticky="ew", pady=2)
+        out_entry.bind("<Return>", lambda _e: self._save_output())
+        ttk.Button(body, text="Simpan", style="Small.TButton",
+                   command=self._save_output).grid(row=8, column=2, padx=(6, 0), pady=2)
+
+        acts = tk.Frame(frm, bg=BG)
+        acts.pack(fill="x", pady=(2, 4))
+        self.gen_btn = ttk.Button(acts, text="\u25b6 Generate stream key", style="Small.TButton",
+                                  command=self._generate)
+        self.gen_btn.pack(side="left")
+        self.test_btn = ttk.Button(acts, text="Tes koneksi", style="Small.TButton",
+                                   command=self._test_conn)
+        self.test_btn.pack(side="left", padx=(6, 0))
+        self.end_btn = ttk.Button(acts, text="\u25a0 End stream", style="Small.TButton",
+                                  command=self._end_stream)
+        self.end_btn.pack(side="left", padx=(6, 0))
+        self.reset_btn = ttk.Button(acts, text="\u21ba Reset default", style="Small.TButton",
+                                    command=self._reset_default)
+        self.reset_btn.pack(side="left", padx=(6, 0))
+        ttk.Button(acts, text="Tutup", style="Small.TButton",
+                   command=self._close).pack(side="right")
+
+        log_card = tk.Frame(frm, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        log_card.pack(fill="both", expand=True)
+        linner = tk.Frame(log_card, bg=CARD)
+        linner.pack(fill="both", expand=True, padx=10, pady=6)
+        tk.Label(linner, text="HASIL / OUTPUT PC", bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8, "bold"), anchor="w").pack(fill="x")
+        box = tk.Frame(linner, bg=PANEL, highlightthickness=1, highlightbackground=BORDER)
+        box.pack(fill="both", expand=True, pady=(4, 0))
+        self.out = tk.Text(
+            box, height=8, font=MONO_FONT, bg=PANEL, fg=FG, insertbackground=FG,
+            relief="flat", borderwidth=0, padx=8, pady=6, wrap="word",
+            state="disabled", selectbackground="#2a3142", selectforeground="#ffffff",
+        )
+        sb = tk.Scrollbar(box, command=self.out.yview, width=10, bg="#1b2029",
+                          troughcolor=PANEL, activebackground="#3a4356",
+                          highlightthickness=0, bd=0, relief="flat")
+        self.out.configure(yscrollcommand=sb.set)
+        self.out.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.out.tag_configure("say", foreground="#7ee787")
+        self.out.tag_configure("err", foreground="#ff6b6b")
+        self.out.tag_configure("info", foreground=MUTED)
+
+    # ---------- thread -> UI ----------
+    def _spawn(self, work, done):
+        def runner():
+            try:
+                res = work()
+            except Exception as exc:
+                res = exc
+            self.q.put((done, res))
+        threading.Thread(target=runner, daemon=True).start()
+
+    def _pump(self):
+        if self._closing:
+            return
+        try:
+            while True:
+                done, res = self.q.get_nowait()
+                try:
+                    done(res)
+                except Exception as exc:
+                    self._log(f"[ui] {exc}", "err")
+        except queue.Empty:
+            pass
+        finally:
+            if not self._closing:
+                self.after(100, self._pump)
+
+    def _log(self, text, tag="info"):
+        try:
+            self.out.configure(state="normal")
+            self.out.insert("end", str(text).rstrip() + "\n", tag)
+            self.out.see("end")
+            self.out.configure(state="disabled")
+        except Exception:
+            pass
+
+    def _set_status(self, text, kind="ok"):
+        self.status_var.set(text)
+        self.status_label.configure(
+            fg={"ok": "#7ee787", "err": "#ff6b6b", "busy": MUTED}.get(kind, MUTED))
+
+    # ---------- state ----------
+    def _load_state(self):
+        self._set_status("memuat konfigurasi PC ...", "busy")
+        self._spawn(rtmp_get_state, self._on_state)
+
+    def _on_state(self, res):
+        if isinstance(res, Exception):
+            self._set_status("gagal membaca config PC", "err")
+            self._log(f"[rtmp] gagal memuat config: {res}", "err")
+            return
+        self._apply_state(res)
+        self._set_status("config PC termuat", "ok")
+        self._load_games()
+
+    def _apply_state(self, state):
+        self.loading = True
+        try:
+            cfg = dict(RTMP_DEFAULT_CFG)
+            cfg.update(state.get("cfg") or {})
+            self.cfg = cfg
+            files = list(state.get("files") or self.cookie_files or [])
+            self.cookie_files = files
+            self.title_var.set(str(cfg.get("title", "")))
+            region = str(cfg.get("region", ""))
+            region = region if region in RTMP_REGIONS else ""
+            self.region_box.current(RTMP_REGIONS.index(region))
+            self.region_hint.configure(text="Auto" if region == "" else region)
+            self.replay_var.set(bool(cfg.get("replay")))
+            self.close_var.set(bool(cfg.get("close_room")))
+            self.mature_var.set(bool(cfg.get("mature")))
+            topic = str(cfg.get("topic", ""))
+            if topic in RTMP_TOPICS:
+                self.topic_box.current(RTMP_TOPICS.index(topic))
+            else:
+                self.topic_var.set(topic)
+            self._render_games(str(cfg.get("game_tag", "0")))
+            cur = str(cfg.get("cookies", "cookies.txt"))
+            show = list(files)
+            if cur and cur not in show:
+                show.append(cur)
+            self.cookie_box["values"] = tuple(show)
+            if cur in show:
+                self.cookie_box.current(show.index(cur))
+            status = str(state.get("cookie_status", ""))
+            self.cookie_status_var.set("Cookies: " + (status or "-"))
+            self.cookie_status_label.configure(
+                fg="#7ee787" if status.startswith("OK") else "#ffb347")
+            self.output_var.set(str(cfg.get("output", "last_stream.json")))
+        finally:
+            self.loading = False
+
+    def _save(self, patch, what):
+        if self.loading:
+            return
+        self._set_status(f"menyimpan {what} ...", "busy")
+        self._spawn(lambda: rtmp_patch_cfg(patch),
+                    lambda res: self._on_saved(what, res))
+
+    def _on_saved(self, what, res):
+        if isinstance(res, Exception):
+            self._set_status(f"gagal simpan {what}", "err")
+            self._log(f"[rtmp] gagal simpan {what}: {res}", "err")
+            self._load_state()
+            return
+        self._apply_state(res)
+        self._log(f"[rtmp] {what} -> config.json PC", "say")
+        self._set_status(f"{what} disimpan", "ok")
+
+    # ---------- field handlers ----------
+    def _save_title(self):
+        title = self.title_var.get().strip()
+        if not title:
+            self._set_status("judul tidak boleh kosong", "err")
+            return
+        self._save({"title": title}, f"Judul = {title}")
+
+    def _on_region(self, _event=None):
+        idx = self.region_box.current()
+        region = RTMP_REGIONS[idx] if 0 <= idx < len(RTMP_REGIONS) else ""
+        self.region_hint.configure(text="Auto" if region == "" else region)
+        self._save({"region": region}, f"Region = {region or 'Auto'}")
+
+    def _save_flag(self, key, value):
+        label = {"replay": "Replay", "close_room": "Close room",
+                 "mature": "Age restricted"}.get(key, key)
+        self._save({key: bool(value)}, f"{label} = {'ON' if value else 'OFF'}")
+
+    def _on_topic(self, _event=None):
+        idx = self.topic_box.current()
+        topic = RTMP_TOPICS[idx] if 0 <= idx < len(RTMP_TOPICS) else self.topic_var.get()
+        if topic == "gaming":
+            # menu.py: topik gaming -> pilih game dari dropdown
+            self._save({"topic": topic}, "Topik = gaming")
+            if not self.games:
+                self._load_games()
+        else:
+            # menu.py: topik selain gaming -> game tag default "0"
+            self.game_var.set("Tanpa game (0)")
+            self._save({"topic": topic, "game_tag": "0"}, f"Topik = {topic}, game tag = 0")
+
+    # ---------- dropdown game ----------
+    def _render_games(self, current_gid=None):
+        """Isi dropdown game; pertahankan pilihan sekarang walau belum ada di daftar."""
+        if current_gid is None:
+            current_gid = str(self.cfg.get("game_tag", "0") or "0")
+        current_gid = str(current_gid)
+        choices = [("0", "Tanpa game (0)")]
+        seen = {"0"}
+        for gid, name in self.games:
+            if gid in seen:
+                continue
+            seen.add(gid)
+            choices.append((gid, f"{name}  [id={gid}]"))
+        if current_gid not in seen:
+            choices.insert(1, (current_gid, f"ID {current_gid} (sekarang)"))
+        self.game_choices = choices
+        self.game_box["values"] = tuple(label for _gid, label in choices)
+        idx = next((i for i, (gid, _l) in enumerate(choices) if gid == current_gid), 0)
+        self.game_box.current(idx)
+        self.game_var.set(choices[idx][1])
+
+    def _on_game(self, _event=None):
+        if self.loading:
+            return
+        idx = self.game_box.current()
+        if not (0 <= idx < len(self.game_choices)):
+            return
+        gid, label = self.game_choices[idx]
+        if gid == "0":
+            what = "Game = Tanpa game (0)"
+        else:
+            name = label.split("  [id=")[0]
+            what = f"Game = {name} ({gid})"
+        self._save({"game_tag": gid}, what)
+
+    def _load_games(self, force=False):
+        """Ambil daftar game TikTok dari internet di PC (latar belakang)."""
+        if self._games_loading or (self.games and not force):
+            return
+        self._games_loading = True
+        self.game_reload_btn.config(state="disabled")
+        self._spawn(rtmp_game_list, self._on_games_loaded)
+
+    def _on_games_loaded(self, res):
+        self._games_loading = False
+        try:
+            self.game_reload_btn.config(state="normal")
+        except Exception:
+            pass
+        if isinstance(res, Exception):
+            self._log(f"[rtmp] gagal memuat daftar game: {res}", "err")
+            self._set_status("daftar game gagal dimuat", "err")
+            return
+        games = []
+        for item in res.get("games") or []:
+            try:
+                gid, name = item[0], item[1]
+            except Exception:
+                continue
+            if gid is not None and name:
+                games.append((str(gid), str(name)))
+        self.games = games
+        self._render_games()
+        self._log(f"[rtmp] daftar game dimuat: {len(games)} game", "info")
+        if res.get("total"):
+            self._set_status(f"{len(games)} game tersedia di dropdown", "ok")
+
+    def _on_cookie(self, _event=None):
+        idx = self.cookie_box.current()
+        values = self.cookie_box["values"]
+        if 0 <= idx < len(values):
+            name = str(values[idx])
+            self._save({"cookies": name}, f"Cookies = {name}")
+
+    def _paste_cookie(self):
+        try:
+            text = self.clipboard_get()
+        except Exception:
+            text = ""
+        if text:
+            self.cookie_text_var.set(text.strip())
+
+    def _login_tiktok(self):
+        """Login TikTok via browser: cookies ditangkap otomatis ke cookies.txt."""
+        if self.app._rtmp_busy:
+            self._set_status("RTMP/login masih diproses ...", "busy")
+            return
+        self._set_status("membuka browser login TikTok ...", "busy")
+        self._log("[login] Browser login TikTok dibuka - selesaikan login "
+                  "(termasuk 2FA bila diminta) di jendela browser.", "info")
+        self.app.start_tiktok_login()
+
+    def _save_cookie_text(self):
+        raw = self.cookie_text_var.get().strip()
+        if not raw:
+            self._set_status("tempel cookie string dulu", "err")
+            return
+        self._set_status("menyimpan cookies.txt di PC ...", "busy")
+        self._spawn(lambda: rtmp_write_cookies(raw),
+                    lambda res: self._on_cookie_written(res))
+
+    def _on_cookie_written(self, res):
+        if isinstance(res, Exception):
+            self._set_status("gagal simpan cookie", "err")
+            self._log(f"[rtmp] gagal simpan cookie: {res}", "err")
+            return
+        self.cookie_text_var.set("")
+        self._apply_state(res)
+        self._log("[rtmp] Cookie baru tersimpan ke cookies.txt (PC)", "say")
+        self._set_status("cookies.txt disimpan", "ok")
+
+    def _save_output(self):
+        name = self.output_var.get().strip()
+        if not name:
+            self._set_status("nama file output tidak boleh kosong", "err")
+            return
+        self._save({"output": name}, f"Output = {name}")
+
+    # ---------- action handlers ----------
+    def _generate(self):
+        if self.app._rtmp_busy:
+            self._set_status("RTMP masih diproses...", "busy")
+            return
+        self.app.rtmp_live_start()
+        self._log("[rtmp] Generate stream key dijalankan (log lengkap di panel LOG utama).", "say")
+        self._set_status("generate stream key ...", "busy")
+
+    def _end_stream(self):
+        if self.app._rtmp_busy:
+            self._set_status("RTMP masih diproses...", "busy")
+            return
+        self.app.rtmp_live_end()
+        self._log("[rtmp] End stream dijalankan (unpublish + finish API, log di panel LOG utama).", "say")
+        self._set_status("menutup stream ...", "busy")
+
+    def _test_conn(self):
+        self._set_status("tes koneksi server TikTok ...", "busy")
+        self._spawn(rtmp_test_conn, self._on_test_conn)
+
+    def _on_test_conn(self, res):
+        if isinstance(res, Exception):
+            self._set_status("tes koneksi gagal", "err")
+            self._log(f"[rtmp] tes koneksi gagal: {res}", "err")
+            return
+        self._log("Server : " + str(res.get("server", "")), "say")
+        self._log("Versi  : " + str(res.get("version", "")), "say")
+        self._log("Cookie : " + str(res.get("cookie", "")), "say")
+        self._set_status("tes koneksi selesai", "ok")
+
+    def _reset_default(self):
+        if not messagebox.askyesno("Menu RTMP", "Reset config.json di PC ke default?",
+                                   parent=self):
+            return
+        self._set_status("reset config.json ...", "busy")
+        self._spawn(rtmp_reset_cfg, self._on_reset)
+
+    def _on_reset(self, res):
+        if isinstance(res, Exception):
+            self._set_status("reset gagal", "err")
+            self._log(f"[rtmp] reset gagal: {res}", "err")
+            return
+        self._apply_state(res)
+        self._log("[rtmp] Config direset ke default.", "say")
+        self._set_status("config direset", "ok")
+
+    def _close(self):
+        self._closing = True
+        try:
+            self.app._rtmp_menu = None
+        except Exception:
+            pass
+        self.destroy()
+
+
+def main():
+    root = tk.Tk()
+    app = App(root)
+    if "--selftest" in sys.argv:
+        root.update_idletasks()
+        print("ukuran dibutuhkan: %dx%d" % (root.winfo_reqwidth(), root.winfo_reqheight()))
+        print("layar           : %dx%d" % (root.winfo_screenwidth(), root.winfo_screenheight()))
+        root.destroy()
+        return
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

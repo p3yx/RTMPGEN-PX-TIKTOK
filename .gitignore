@@ -1,0 +1,20 @@
+__pycache__/
+*.py[cod]
+build/
+dist/
+*.spec
+*.exe
+
+# Data runtime & rahasia (jangan pernah commit)
+rtmp-pc/
+ai_server.json
+cookies.txt
+cookies*.txt
+last_stream.json
+old-last_stream.json.*
+peyx_tts_seen.json
+speak-inbox/
+
+.venv/
+venv/
+.env
