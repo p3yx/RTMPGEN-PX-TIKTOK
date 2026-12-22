@@ -526,6 +526,43 @@ def _embed_child_window(hwnd, parent_hwnd, width, height):
         return False
 
 
+def find_window_for_pid(pid, title=None):
+    """HWND milik proses pid dengan judul persis (atau judul pertama bila titleNone).
+
+    Mencari berdasarkan PID, bukan judul saja: judul jendela preview aplikasi
+    dan jendela scrcpy bisa sama, sehingga FindWindow-by-title sering
+    mengembalikan jendela aplikasi sendiri.
+    """
+    if not pid or sys.platform != "win32":
+        return 0
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p,
+                                                    ctypes.POINTER(ctypes.c_ulong)]
+        user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        found = []
+
+        def _cb(hwnd, _lp):
+            wpid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(wpid))
+            if wpid.value != pid:
+                return True
+            buf = ctypes.create_unicode_buffer(256)
+            user32.GetWindowTextW(hwnd, buf, 256)
+            if title is None or buf.value == title:
+                if buf.value:
+                    found.append(hwnd)
+                    return False  # berhenti di kecocokan pertama
+            return True
+
+        user32.EnumWindows(ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p,
+                                              ctypes.c_void_p)(_cb), 0)
+        return found[0] if found else 0
+    except Exception:
+        return 0
+
+
 def _download_file(url, dest, timeout=180):
     req = urllib.request.Request(url, headers={"User-Agent": "RTMPGEN-PX-TIKTOK"})
     with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as fh:
@@ -2095,10 +2132,14 @@ class App:
         except Exception:
             fh = None
         try:
+            # Tersembunyi sejak lahir: jendela scrcpy baru ditampilkan setelah
+            # berhasil dibenamkan ke jendela preview aplikasi (tidak ada jendela
+            # dobel/console kosong di taskbar).
             proc = subprocess.Popen(
                 args, stdin=subprocess.DEVNULL,
                 stdout=fh if fh else subprocess.DEVNULL,
-                stderr=subprocess.STDOUT if fh else subprocess.DEVNULL)
+                stderr=subprocess.STDOUT if fh else subprocess.DEVNULL,
+                **_hidden_kwargs())
         except Exception as exc:
             if fh:
                 fh.close()
@@ -2245,7 +2286,7 @@ class App:
         self._phone_mic_muted = False
         self.ui_q.put(("phone_status", "ok",
                        "Scrcpy aplikasi jalan - di OBS pilih jendela "
-                       "'RTMPGEN Kamera HP' pada Window Capture"))
+                       "'RTMPGEN Kamera HP — Preview' pada Window Capture"))
         self.ui_q.put(("log", "say",
                        "[hp] Scrcpy aplikasi jalan (judul RTMPGEN Kamera HP). "
                        "Di OBS: Window Capture -> pilih jendela itu."))
@@ -2283,6 +2324,7 @@ class App:
 
     def stop_phone_media(self):
         """Matikan HANYA proses scrcpy yang diluncurkan aplikasi (PID sendiri)."""
+        self._close_phone_preview()
         if not self._stop_own_phone_procs():
             self.ui_q.put(("phone_status", "err", "Scrcpy aplikasi tidak sedang jalan"))
             return
@@ -2290,6 +2332,19 @@ class App:
         self.ui_q.put(("log", "info",
                        "[hp] Scrcpy aplikasi dihentikan. "
                        "Proses scrcpy lain (manual) tidak disentuh."))
+
+    def _close_phone_preview(self):
+        """Tutup jendela preview kamera bila ada (tanpa memanggil stop lagi)."""
+        win = getattr(self, "_phone_preview_win", None)
+        self._phone_preview_win = None
+        if win is None:
+            return
+        try:
+            if win.winfo_exists():
+                win._closing = True
+                win.destroy()
+        except Exception:
+            pass
 
     def _apply_icon_to_scrcpy_window(self, proc, timeout_sec=15, title="RTMPGEN Kamera HP"):
         """Thread daemon: cari jendela scrcpy instance aplikasi lalu pasang ikon aplikasi.
@@ -2314,7 +2369,7 @@ class App:
             if proc is not None and proc.poll() is not None:
                 return
             try:
-                hwnd = user32.FindWindowW(None, title)
+                hwnd = find_window_for_pid(proc.pid if proc is not None else 0, title)
             except Exception:
                 return
             if hwnd:
@@ -3877,7 +3932,7 @@ class PhoneMediaWindow(tk.Toplevel):
                       "3) Atur Video/Kamera/Kualitas/FPS/bitrate dan Sumber audio di atas "
                       "(Mic + Kurangi Noise memakai voice-communication bawaan Android), "
                       "lalu klik Mulai. Di OBS tambahkan Window Capture lalu pilih jendela "
-                      "'RTMPGEN Kamera HP'; untuk mic HP tangkap audio instance ini di OBS "
+                      "'RTMPGEN Kamera HP — Preview'; untuk mic HP tangkap audio instance ini di OBS "
                       "(Application Audio Capture: scrcpy) dan pakai headset agar tidak feedback. "
                       "Video & mic adalah satu proses scrcpy; pisahkan di OBS lewat "
                       "Window Capture (gambar) + Application Audio Capture (mic) — "
@@ -4190,7 +4245,7 @@ class PhonePreviewWindow(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app.root)
         self.app = app
-        self.title("RTMPGEN Kamera HP")
+        self.title("RTMPGEN Kamera HP — Preview")
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         w, h = min(860, sw - 40), min(600, sh - 90)
         self.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(12, (sh - h) // 2)}")
@@ -4198,6 +4253,7 @@ class PhonePreviewWindow(tk.Toplevel):
         self.configure(bg=BG)
         set_dark_titlebar(self)
         apply_app_icon(self)
+        self._closing = False
         self._embedded_hwnd = 0
         self._embed_started_at = time.time()
         self._embed_poll_active = False
@@ -4282,7 +4338,7 @@ class PhonePreviewWindow(tk.Toplevel):
         jaga agar tetap menempel (SDL kadang memasang ulang dirinya jadi
         top-level sesaat setelah dibuat — parent diverifikasi tiap poll)."""
         try:
-            if not self.winfo_exists():
+            if self._closing or not self.winfo_exists():
                 self._embed_poll_active = False
                 return
         except Exception:
@@ -4315,11 +4371,13 @@ class PhonePreviewWindow(tk.Toplevel):
         title = ("RTMPGEN Kamera HP Video"
                  if self.app._phone_current.get("split_av")
                  else "RTMPGEN Kamera HP")
-        hwnd = None
-        try:
-            hwnd = user32.FindWindowW(None, title)
-        except Exception:
-            hwnd = None
+        proc = getattr(self.app, "_phone_proc", None)
+        if proc is not None and proc.poll() is not None and not self._embedded_hwnd:
+            self._embed_poll_active = False
+            return
+        # Cari berdasarkan PID proses scrcpy: judul saja bisa kena jendela
+        # preview aplikasi ini sendiri yang judulnya mirip.
+        hwnd = find_window_for_pid(proc.pid if proc is not None else 0, title)
         if hwnd:
             # Tunggu jendela stabil ~1 detik sebelum dibenamkan: SDL yang baru
             # dibuat kadang memasang ulang dirinya jadi top-level sesaat
@@ -4333,6 +4391,10 @@ class PhonePreviewWindow(tk.Toplevel):
                 if _embed_child_window(hwnd, frame_hwnd,
                                        max(frame.winfo_width(), 16),
                                        max(frame.winfo_height(), 16)):
+                    try:
+                        user32.ShowWindow(hwnd, 5)  # SW_SHOW: tampil sebagai child
+                    except Exception:
+                        pass
                     self._embedded_hwnd = hwnd
                     self._hide_waiting()
                     self.status_var.set("Kamera HP tampil di jendela aplikasi.")
@@ -4451,6 +4513,8 @@ class PhonePreviewWindow(tk.Toplevel):
             pass
 
     def _close(self):
+        # Menutup jendela kamera = kamera/mic aplikasi ikut berhenti.
+        self._closing = True
         try:
             self.app._phone_preview_win = None
         except Exception:

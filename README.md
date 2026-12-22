@@ -36,6 +36,8 @@ tidak perlu STB.
   otomatis dicoba ulang tanpa mode kecepatan tinggi. Video tampil di jendela
   preview khusus aplikasi (bukan jendela scrcpy lepas) dengan toolbar sendiri:
   Ganti Kamera, Cermin, Mute Mic, Zoom ±, Senter, Snapshot, Layar Penuh, Stop.
+  Proses scrcpy diluncurkan tersembunyi (tanpa console) dan hanya muncul setelah
+  dibenamkan ke jendela aplikasi; menutup jendela kamera ikut menghentikan kamera/mic.
   Satu proses scrcpy saja untuk video+audio — pisahkan di OBS lewat Window Capture
   (gambar) + Application Audio Capture (mic); dua proses pada HP yang sama bentrok
   di server scrcpy dan membuat jendela dobel.
