@@ -36,6 +36,9 @@ tidak perlu STB.
   otomatis dicoba ulang tanpa mode kecepatan tinggi. Video tampil di jendela
   preview khusus aplikasi (bukan jendela scrcpy lepas) dengan toolbar sendiri:
   Ganti Kamera, Cermin, Mute Mic, Zoom ±, Senter, Snapshot, Layar Penuh, Stop.
+  Satu proses scrcpy saja untuk video+audio — pisahkan di OBS lewat Window Capture
+  (gambar) + Application Audio Capture (mic); dua proses pada HP yang sama bentrok
+  di server scrcpy dan membuat jendela dobel.
 - **Login TikTok** — tombol login membuka browser Edge/Chrome ke halaman login TikTok
   dengan profil khusus. Setelah login berhasil (termasuk 2FA bila diminta), cookies
   ditangkap otomatis lewat CDP dan disimpan ke `rtmp-pc\cookies.txt`. Tidak perlu

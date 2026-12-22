@@ -312,7 +312,7 @@ PHONE_SETTING_DEFAULTS = {"video": "Kamera", "facing": "Belakang", "camera_id": 
                           "camera_high_speed": "Mati", "camera_ar": "Otomatis",
                           "audio_source": "Mic HP", "audio_codec": "Otomatis",
                           "audio_bitrate": "128K", "audio_buffer": "Otomatis",
-                          "audio_playback": "Ya", "split_av": "Ya", "phone_preview": "Ya",
+                          "audio_playback": "Ya", "split_av": "Tidak", "phone_preview": "Ya",
                           "wireless_ip": "", "wireless_port": ""}
 
 
@@ -2215,39 +2215,15 @@ class App:
             return self._launch_phone_proc(args, label)
 
         if split_av and video == "Kamera" and audio_source != "Tanpa suara":
-            vargs = build_scrcpy_args(
-                scr, serial, video, facing, audio_source="Tanpa suara",
-                title="RTMPGEN Kamera HP Video", **common)
-            aargs = build_scrcpy_args(
-                scr, serial, "Tanpa video", facing, audio_source=audio_source,
-                audio_bitrate=audio_bitrate, audio_codec=audio_codec,
-                audio_buffer=audio_buffer, audio_playback=audio_playback,
-                title="RTMPGEN Kamera HP Mic", **common)
-            self._phone_proc = _launch(vargs, "video")
-            self._phone_audio_proc = _launch(aargs, "mic")
-            if not self._phone_proc or not self._phone_audio_proc:
-                self._stop_own_phone_procs()
-                self.ui_q.put(("phone_status", "err",
-                               "Gagal memulai scrcpy terpisah (lihat LOG) - coba lagi"))
-                return False
-            self._phone_current = dict(
-                serial=serial, video=video, facing=facing, quality=quality, fps=fps,
-                video_bitrate=video_bitrate, audio_source=audio_source,
-                audio_bitrate=audio_bitrate, camera_id=camera_id, camera_ar=camera_ar,
-                camera_zoom=camera_zoom, camera_torch=camera_torch,
-                camera_high_speed=camera_high_speed, audio_codec=audio_codec,
-                audio_buffer=audio_buffer, audio_playback=audio_playback,
-                split_av=True, flip=False)
-            self._phone_mic_muted = False
-            self.ui_q.put(("phone_status", "ok",
-                           "Video+Mic terpisah jalan - OBS: Window Capture "
-                           "'RTMPGEN Kamera HP Video' + Application Audio "
-                           "Capture 'RTMPGEN Kamera HP Mic'"))
-            self.ui_q.put(("log", "say",
-                           "[hp] Scrcpy aplikasi TERPISAH jalan: video "
-                           "(RTMPGEN Kamera HP Video) + mic "
-                           "(RTMPGEN Kamera HP Mic). Keduanya hanya proses aplikasi."))
-            return True
+            # Dua proses scrcpy pada HP yang sama saling bentrok di server
+            # perangkat (proses kedua mematikan yang pertama, jendela dobel).
+            # Satu proses saja: pisahkan di OBS lewat Window Capture (video)
+            # + Application Audio Capture (mic) pada proses yang sama.
+            self.ui_q.put(("log", "info",
+                           "[hp] Mode 2 proses pada HP yang sama dimatikan "
+                           "(server scrcpy bentrok, jendela dobel); memakai "
+                           "1 proses - pisahkan di OBS: Window Capture + "
+                           "Application Audio Capture."))
 
         args = build_scrcpy_args(
             scr, serial, video, facing, audio_source=audio_source,
@@ -2396,6 +2372,18 @@ class App:
         old = self._phone_proc
         self._phone_proc = None
         self._terminate_own_proc(old)
+        if old is not None:
+            for _ in range(50):
+                if old.poll() is not None:
+                    break
+                time.sleep(0.1)
+            if old.poll() is None:
+                self.ui_q.put(("phone_status", "err",
+                               "Proses kamera lama belum mati - klik Stop di panel lalu Mulai lagi"))
+                self.ui_q.put(("log", "error",
+                               "[hp] Mulai ulang dibatalkan: proses video lama "
+                               "(PID sendiri) masih hidup, cegah jendela dobel."))
+                return False
         scr = find_scrcpy_exe()
         if not scr:
             self.ui_q.put(("phone_status", "err",
@@ -3778,7 +3766,6 @@ class PhoneMediaWindow(tk.Toplevel):
         self.abitrate_var = tk.StringVar(value=saved["audio_bitrate"])
         self.audio_buffer_var = tk.StringVar(value=saved["audio_buffer"])
         self.audio_playback_var = tk.StringVar(value=saved["audio_playback"])
-        self.split_var = tk.BooleanVar(value=(saved.get("split_av", "Ya") == "Ya"))
         self.preview_var = tk.BooleanVar(value=(saved.get("phone_preview", "Ya") == "Ya"))
         self.wireless_ip_var = tk.StringVar(value=saved.get("wireless_ip", ""))
         self.wireless_port_var = tk.StringVar(value=saved.get("wireless_port", ""))
@@ -3859,29 +3846,26 @@ class PhoneMediaWindow(tk.Toplevel):
         combo(13, self.audio_buffer_var, ["Otomatis", "50 ms", "100 ms", "200 ms"])
         lbl(14, "Putar audio di PC")
         combo(14, self.audio_playback_var, ["Ya", "Tidak"])
-        lbl(15, "Pisah video/audio")
-        ttk.Checkbutton(body, text="2 proses scrcpy terpisah (video + mic)",
-                        variable=self.split_var).grid(row=15, column=1, sticky="w", pady=2)
-        lbl(16, "Jendela preview")
+        lbl(15, "Jendela preview")
         ttk.Checkbutton(body, text="Tampilkan jendela aplikasi khusus (bukan jendela scrcpy)",
-                        variable=self.preview_var).grid(row=16, column=1, sticky="w", pady=2)
-        lbl(17, "Perangkat")
+                        variable=self.preview_var).grid(row=15, column=1, sticky="w", pady=2)
+        lbl(16, "Perangkat")
         self.device_box = ttk.Combobox(body, state="readonly", textvariable=self.device_var,
                                        values=[])
-        self.device_box.grid(row=17, column=1, sticky="ew", pady=2)
+        self.device_box.grid(row=16, column=1, sticky="ew", pady=2)
         ttk.Button(body, text="Refresh", style="Small.TButton",
                    command=lambda: self._refresh_devices(auto_connect=True)).grid(
-                       row=17, column=2, padx=(6, 0), pady=2)
-        lbl(18, "IP:Port HP")
+                       row=16, column=2, padx=(6, 0), pady=2)
+        lbl(17, "IP:Port HP")
         wireless_row = tk.Frame(body, bg=CARD)
-        wireless_row.grid(row=18, column=1, sticky="ew", pady=2)
+        wireless_row.grid(row=17, column=1, sticky="ew", pady=2)
         ttk.Entry(wireless_row, textvariable=self.wireless_ip_var).pack(
             side="left", fill="x", expand=True)
         tk.Label(wireless_row, text=":", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 0))
         ttk.Entry(wireless_row, textvariable=self.wireless_port_var, width=9).pack(
             side="left", padx=(4, 0))
         wireless_btns = tk.Frame(body, bg=CARD)
-        wireless_btns.grid(row=18, column=2, sticky="w", padx=(6, 0), pady=2)
+        wireless_btns.grid(row=17, column=2, sticky="w", padx=(6, 0), pady=2)
         ttk.Button(wireless_btns, text="Hubungkan", style="Small.TButton",
                    command=self._connect_wireless).pack(side="left")
         ttk.Button(wireless_btns, text="Cari Otomatis", style="Small.TButton",
@@ -3895,10 +3879,9 @@ class PhoneMediaWindow(tk.Toplevel):
                       "lalu klik Mulai. Di OBS tambahkan Window Capture lalu pilih jendela "
                       "'RTMPGEN Kamera HP'; untuk mic HP tangkap audio instance ini di OBS "
                       "(Application Audio Capture: scrcpy) dan pakai headset agar tidak feedback. "
-                      "Centang 'Pisah video/audio' bila ingin seperti Ninja: dua proses terpisah "
-                      "— video di Window Capture 'RTMPGEN Kamera HP Video' dan mic di "
-                      "Application Audio Capture 'RTMPGEN Kamera HP Mic', masing-masing bisa "
-                      "dimute/diatur sendiri di OBS. "
+                      "Video & mic adalah satu proses scrcpy; pisahkan di OBS lewat "
+                      "Window Capture (gambar) + Application Audio Capture (mic) — "
+                      "keduanya bisa dimute/diatur sendiri di mixer OBS. "
                       "AWB/fokus/exposure tetap otomatis dari Android (scrcpy tidak membuka "
                       "kontrol manual AWB); tombol Daftar menampilkan kamera & ukuran valid "
                       "dari HP ke LOG utama. Aplikasi tetap berjalan normal walau belum ada "
@@ -4093,7 +4076,7 @@ class PhoneMediaWindow(tk.Toplevel):
                 "audio_bitrate": self.abitrate_var.get(),
                 "audio_buffer": self.audio_buffer_var.get(),
                 "audio_playback": self.audio_playback_var.get(),
-                "split_av": "Ya" if self.split_var.get() else "Tidak",
+                "split_av": "Tidak",
                 "phone_preview": "Ya" if self.preview_var.get() else "Tidak",
                 "wireless_ip": self.wireless_ip_var.get().strip(),
                 "wireless_port": self.wireless_port_var.get().strip()}
@@ -4218,6 +4201,8 @@ class PhonePreviewWindow(tk.Toplevel):
         self._embedded_hwnd = 0
         self._embed_started_at = time.time()
         self._embed_poll_active = False
+        self._embed_candidate_hwnd = 0
+        self._embed_first_seen_at = 0
 
         cur = dict(getattr(app, "_phone_current", {}) or {})
         self._facing = cur.get("facing", "Belakang")
@@ -4336,15 +4321,23 @@ class PhonePreviewWindow(tk.Toplevel):
         except Exception:
             hwnd = None
         if hwnd:
-            frame = self.video_frame
-            if _embed_child_window(hwnd, frame_hwnd,
-                                   max(frame.winfo_width(), 16),
-                                   max(frame.winfo_height(), 16)):
-                self._embedded_hwnd = hwnd
-                self._hide_waiting()
-                self.status_var.set("Kamera HP tampil di jendela aplikasi.")
-                self.after(500, self._poll_embed)
-                return
+            # Tunggu jendela stabil ~1 detik sebelum dibenamkan: SDL yang baru
+            # dibuat kadang memasang ulang dirinya jadi top-level sesaat
+            # setelah embed terlalu dini (tampak seperti jendela dobel).
+            now = time.time()
+            if getattr(self, "_embed_candidate_hwnd", 0) != hwnd:
+                self._embed_candidate_hwnd = hwnd
+                self._embed_first_seen_at = now
+            elif now - getattr(self, "_embed_first_seen_at", now) >= 1.0:
+                frame = self.video_frame
+                if _embed_child_window(hwnd, frame_hwnd,
+                                       max(frame.winfo_width(), 16),
+                                       max(frame.winfo_height(), 16)):
+                    self._embedded_hwnd = hwnd
+                    self._hide_waiting()
+                    self.status_var.set("Kamera HP tampil di jendela aplikasi.")
+                    self.after(500, self._poll_embed)
+                    return
         try:
             self.after(150, self._poll_embed)
         except Exception:
