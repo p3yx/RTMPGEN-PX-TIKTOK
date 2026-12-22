@@ -3352,7 +3352,7 @@ class PhoneMediaWindow(tk.Toplevel):
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         w, h = min(640, sw - 50), min(720, sh - 90)
         self.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(12, (sh - h) // 2)}")
-        self.minsize(560, 640)
+        self.minsize(560, 540)
         self.configure(bg=BG)
         set_dark_titlebar(self)
         apply_app_icon(self)
@@ -3386,9 +3386,27 @@ class PhoneMediaWindow(tk.Toplevel):
         tk.Label(frm, textvariable=self.status_var, bg=BG, fg=MUTED,
                  font=("Segoe UI", 8), anchor="w", justify="left", wraplength=600).pack(fill="x", pady=(2, 6))
 
-        form = tk.Frame(frm, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        form.pack(fill="x", pady=(0, 6))
-        body = tk.Frame(form, bg=CARD)
+        # Area setting bisa discroll; baris tombol di bawah selalu terlihat.
+        scroll_frame = tk.Frame(frm, bg=BG)
+        scroll_frame.pack(fill="both", expand=True, pady=(0, 6))
+        self._canvas = tk.Canvas(scroll_frame, bg=BG, highlightthickness=0)
+        self._canvas.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(scroll_frame, orient="vertical",
+                                  command=self._canvas.yview)
+        scrollbar.pack(side="right", fill="y")
+        self._canvas.configure(yscrollcommand=scrollbar.set)
+        inner = tk.Frame(self._canvas, bg=CARD, highlightthickness=1,
+                         highlightbackground=BORDER)
+        self._canvas_window = self._canvas.create_window((0, 0), window=inner, anchor="nw")
+        inner.bind("<Configure>",
+                   lambda _e: self._canvas.configure(scrollregion=self._canvas.bbox("all")))
+        self._canvas.bind("<Configure>",
+                          lambda e: self._canvas.itemconfig(self._canvas_window, width=e.width))
+        self._canvas.bind("<Enter>",
+                          lambda _e: self._canvas.bind_all("<MouseWheel>", self._on_mousewheel))
+        self._canvas.bind("<Leave>",
+                          lambda _e: self._canvas.unbind_all("<MouseWheel>"))
+        body = tk.Frame(inner, bg=CARD)
         body.pack(fill="x", padx=12, pady=8)
         body.columnconfigure(1, weight=1)
 
@@ -3441,7 +3459,7 @@ class PhoneMediaWindow(tk.Toplevel):
         ttk.Button(body, text="Refresh", style="Small.TButton",
                    command=self._refresh_devices).grid(row=15, column=2, padx=(6, 0), pady=2)
 
-        tk.Label(frm,
+        tk.Label(inner,
                  text="Cara pakai: 1) Aktifkan USB/WiFi debugging di HP (USB disarankan). "
                       "2) Hubungkan HP, klik Refresh, pilih perangkat. "
                       "3) Atur Video/Kamera/Kualitas/FPS/bitrate dan Sumber audio di atas "
@@ -3454,8 +3472,8 @@ class PhoneMediaWindow(tk.Toplevel):
                       "dari HP ke LOG utama. Aplikasi tetap berjalan normal walau belum ada "
                       "scrcpy/ADB di PC — klik Unduh Tools untuk memasangnya ke folder aplikasi. "
                       "Stop hanya mematikan instance aplikasi; scrcpy manual lain tidak disentuh.",
-                 bg=BG, fg=MUTED, font=("Segoe UI", 8), anchor="w", justify="left",
-                 wraplength=600).pack(fill="x", pady=(0, 6))
+                 bg=CARD, fg=MUTED, font=("Segoe UI", 8), anchor="w", justify="left",
+                 wraplength=580).pack(fill="x", padx=12, pady=(0, 8))
 
         btns = tk.Frame(frm, bg=BG)
         btns.pack(fill="x")
@@ -3473,6 +3491,12 @@ class PhoneMediaWindow(tk.Toplevel):
 
         self.protocol("WM_DELETE_WINDOW", self._close)
         self._refresh_devices()
+
+    def _on_mousewheel(self, event):
+        try:
+            self._canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+        except Exception:
+            pass
 
     # ---------- perangkat & tools ----------
     def _refresh_devices(self):

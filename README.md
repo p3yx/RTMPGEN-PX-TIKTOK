@@ -20,6 +20,8 @@ tidak perlu STB.
   Sumber audio (Mic HP, Mic + Kurangi Noise berbasis voice-communication Android,
   Mic Voice Recognition, Mic Camcorder, Suara HP, Tanpa suara), codec/bitrate/buffer
   audio, dan putar-tidak audio di PC (semua tersimpan otomatis), lalu Mulai/Stop.
+  Area setting panel bisa discroll (mouse wheel/scrollbar) dan tombol
+  Mulai/Stop/Unduh/Tutup selalu terlihat di bawah.
   AWB/fokus/exposure tetap otomatis dari Android karena scrcpy tidak membuka kontrol
   manualnya; tombol Daftar menampilkan kamera & ukuran valid dari HP ke LOG.
   Tanpa scrcpy/ADB terpasang pun aplikasi tetap berjalan normal (TTS/RTMP/AI) —
