@@ -203,6 +203,64 @@ def adb_devices(adb):
     return out
 
 
+def _format_endpoint(host, port):
+    """Format host:port untuk `adb connect` (IPv6 dibungkus siku)."""
+    host = str(host or "").strip().strip("[]")
+    port = str(port or "").strip()
+    if ":" in host and not host.startswith("["):
+        return f"[{host}]:{port}"
+    return f"{host}:{port}"
+
+
+def adb_mdns_services(adb):
+    """[(nama layanan, host, port)] WiFi-ADB dari `adb mdns services`.
+
+    Port wireless debugging berubah tiap restart/HP dimatikan, tetapi nama
+    layanannya tetap diumumkan via mDNS — dari sinilah endpoint terbaru
+    ditemukan otomatis tanpa menghapal port.
+    """
+    if not adb:
+        return []
+    try:
+        proc = subprocess.run([adb, "mdns", "services"], capture_output=True, text=True,
+                              timeout=15, **_hidden_kwargs())
+    except Exception:
+        return []
+    out, seen = [], set()
+    for line in (proc.stdout or "").splitlines():
+        if "_adb-tls-connect" not in line:
+            continue
+        parts = line.split()
+        if not parts:
+            continue
+        name = parts[0]
+        token = parts[-1]
+        if token.startswith("[") and "]:" in token:
+            host = token[1:token.rfind("]")]
+            port = token[token.rfind("]") + 2:]
+        elif ":" in token:
+            host, port = token.rsplit(":", 1)
+        else:
+            continue
+        if host and port.isdigit() and (host, port) not in seen:
+            seen.add((host, port))
+            out.append((name, host, port))
+    return out
+
+
+def adb_connect(adb, endpoint):
+    """`adb connect <ip:port>`; True bila tersambung (termasuk sudah terhubung)."""
+    if not adb or not endpoint:
+        return False
+    try:
+        proc = subprocess.run([adb, "connect", endpoint], capture_output=True, text=True,
+                              timeout=12, **_hidden_kwargs())
+    except Exception:
+        return False
+    out = ((proc.stdout or "") + (proc.stderr or "")).lower()
+    return "connected to" in out and "failed" not in out and "cannot" not in out
+
+
 def running_scrcpy_serials():
     """{serial: pid} proses scrcpy yang SUDAH jalan (read-only via CIM).
 
@@ -254,7 +312,8 @@ PHONE_SETTING_DEFAULTS = {"video": "Kamera", "facing": "Belakang", "camera_id": 
                           "camera_high_speed": "Mati", "camera_ar": "Otomatis",
                           "audio_source": "Mic HP", "audio_codec": "Otomatis",
                           "audio_bitrate": "128K", "audio_buffer": "Otomatis",
-                          "audio_playback": "Ya"}
+                          "audio_playback": "Ya", "split_av": "Ya",
+                          "wireless_ip": "", "wireless_port": ""}
 
 
 def build_scrcpy_args(scrcpy, serial, video, facing, quality="720p", fps="30",
@@ -262,7 +321,7 @@ def build_scrcpy_args(scrcpy, serial, video, facing, quality="720p", fps="30",
                       camera_id="Otomatis", camera_ar="Otomatis", camera_zoom="1.0",
                       camera_torch="Mati", camera_high_speed="Mati",
                       audio_codec="Otomatis", audio_buffer="Otomatis",
-                      audio_playback="Ya", help_text=None):
+                      audio_playback="Ya", title="RTMPGEN Kamera HP", help_text=None):
     """Argumen instance scrcpy MILIK aplikasi (judul jendela khusus).
 
     Judul 'RTMPGEN Kamera HP' membuat instance aplikasi tampil sebagai sumber
@@ -287,7 +346,7 @@ def build_scrcpy_args(scrcpy, serial, video, facing, quality="720p", fps="30",
     if serial:
         args.append(f"--serial={serial}")
     if "--window-title" in help_text:
-        args.append("--window-title=RTMPGEN Kamera HP")
+        args.append(f"--window-title={title}")
     if video == "Kamera":
         if "--video-source" in help_text:
             args += ["--video-source=camera"]
@@ -1280,6 +1339,7 @@ class App:
         self._rtmp_menu = None
         self._phone_media_win = None
         self._phone_proc = None
+        self._phone_audio_proc = None
         self._login_proc = None
         self._login_port = None
         self._tiktok_log = QueueLogHandler(self.ui_q)
@@ -1745,6 +1805,16 @@ class App:
                         dlg._set_status(text, "ok" if tag == "ok" else "err")
                 except Exception:
                     pass
+        elif kind == "phone_endpoint":
+            dlg = getattr(self, "_phone_media_win", None)
+            if dlg is not None:
+                try:
+                    if dlg.winfo_exists():
+                        dlg.wireless_ip_var.set(tag)
+                        dlg.wireless_port_var.set(text)
+                        dlg._save_current()
+                except Exception:
+                    pass
         elif kind == "phone_refresh":
             dlg = getattr(self, "_phone_media_win", None)
             if dlg is not None:
@@ -1973,11 +2043,22 @@ class App:
                           camera_id="Otomatis", camera_ar="Otomatis", camera_zoom="1.0",
                           camera_torch="Mati", camera_high_speed="Mati",
                           audio_codec="Otomatis", audio_buffer="Otomatis",
-                          audio_playback="Ya"):
+                          audio_playback="Ya", split_av=True):
         """Mulai instance scrcpy MILIK aplikasi (proses manual user tidak disentuh).
 
         Mengembalikan True bila proses aplikasi berhasil diluncurkan.
+
+        split_av=True dan video+audio dua-duanya aktif: diluncurkan DUA proses
+        terpisah seperti VDO.Ninja — video saja (judul '... Video', tanpa
+        audio) dan mic saja (judul '... Mic', tanpa video) — supaya di OBS
+        keduanya source terpisah yang bisa diatur sendiri-sendiri.
         """
+        if video == "Kamera + Mic":
+            video = "Kamera"
+        elif video == "Kamera saja":
+            video, audio_source = "Kamera", "Tanpa suara"
+        elif video == "Mic saja":
+            video = "Tanpa video"
         adb = find_adb_exe()
         scr = find_scrcpy_exe()
         if not adb or not scr:
@@ -1988,7 +2069,7 @@ class App:
                            "(unduh resmi ke folder tools aplikasi), atau pasang "
                            "scrcpy lalu Refresh perangkat."))
             return False
-        if self._phone_proc is not None and self._phone_proc.poll() is None:
+        if self.phone_running():
             self.ui_q.put(("phone_status", "err",
                            "Scrcpy aplikasi sudah jalan - Stop dulu untuk ganti mode"))
             return False
@@ -2003,27 +2084,65 @@ class App:
             self.ui_q.put(("phone_status", "err",
                            f"HP sedang dipakai scrcpy lain (PID {running[serial]}) - "
                            "instance aplikasi tetap terpisah"))
+        common = dict(quality=quality, fps=fps, video_bitrate=video_bitrate,
+                      camera_id=camera_id, camera_ar=camera_ar,
+                      camera_zoom=camera_zoom, camera_torch=camera_torch,
+                      camera_high_speed=camera_high_speed)
+
+        def _launch(args, label):
+            self.ui_q.put(("log", "info",
+                           f"[hp] memulai scrcpy {label}: " + " ".join(args[1:])))
+            try:
+                proc = subprocess.Popen(
+                    args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL)
+            except Exception as exc:
+                self.ui_q.put(("log", "error",
+                               f"[hp] Gagal memulai scrcpy {label}: {exc}"))
+                return None
+            if sys.platform == "win32":
+                title = next((a.split("=", 1)[1] for a in args
+                              if a.startswith("--window-title=")),
+                             "RTMPGEN Kamera HP")
+                threading.Thread(target=self._apply_icon_to_scrcpy_window,
+                                 args=(proc, 15, title), daemon=True).start()
+            return proc
+
+        if split_av and video == "Kamera" and audio_source != "Tanpa suara":
+            vargs = build_scrcpy_args(
+                scr, serial, video, facing, audio_source="Tanpa suara",
+                title="RTMPGEN Kamera HP Video", **common)
+            aargs = build_scrcpy_args(
+                scr, serial, "Tanpa video", facing, audio_source=audio_source,
+                audio_bitrate=audio_bitrate, audio_codec=audio_codec,
+                audio_buffer=audio_buffer, audio_playback=audio_playback,
+                title="RTMPGEN Kamera HP Mic", **common)
+            self._phone_proc = _launch(vargs, "video")
+            self._phone_audio_proc = _launch(aargs, "mic")
+            if not self._phone_proc or not self._phone_audio_proc:
+                self._stop_own_phone_procs()
+                self.ui_q.put(("phone_status", "err",
+                               "Gagal memulai scrcpy terpisah (lihat LOG) - coba lagi"))
+                return False
+            self.ui_q.put(("phone_status", "ok",
+                           "Video+Mic terpisah jalan - OBS: Window Capture "
+                           "'RTMPGEN Kamera HP Video' + Application Audio "
+                           "Capture 'RTMPGEN Kamera HP Mic'"))
+            self.ui_q.put(("log", "say",
+                           "[hp] Scrcpy aplikasi TERPISAH jalan: video "
+                           "(RTMPGEN Kamera HP Video) + mic "
+                           "(RTMPGEN Kamera HP Mic). Keduanya hanya proses aplikasi."))
+            return True
+
         args = build_scrcpy_args(
-            scr, serial, video, facing, quality=quality, fps=fps,
-            video_bitrate=video_bitrate, audio_source=audio_source,
-            audio_bitrate=audio_bitrate, camera_id=camera_id, camera_ar=camera_ar,
-            camera_zoom=camera_zoom, camera_torch=camera_torch,
-            camera_high_speed=camera_high_speed, audio_codec=audio_codec,
-            audio_buffer=audio_buffer, audio_playback=audio_playback)
-        self.ui_q.put(("log", "info",
-                       "[hp] memulai scrcpy aplikasi: " + " ".join(args[1:])))
-        try:
-            self._phone_proc = subprocess.Popen(
-                args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL)
-        except Exception as exc:
-            self._phone_proc = None
-            self.ui_q.put(("phone_status", "err", f"Gagal memulai scrcpy: {exc}"))
-            self.ui_q.put(("log", "error", f"[hp] Gagal memulai scrcpy aplikasi: {exc}"))
+            scr, serial, video, facing, audio_source=audio_source,
+            audio_bitrate=audio_bitrate, audio_codec=audio_codec,
+            audio_buffer=audio_buffer, audio_playback=audio_playback, **common)
+        self._phone_proc = _launch(args, "aplikasi")
+        if self._phone_proc is None:
+            self.ui_q.put(("phone_status", "err",
+                           "Gagal memulai scrcpy (lihat LOG) - coba lagi"))
             return False
-        if sys.platform == "win32":
-            threading.Thread(target=self._apply_icon_to_scrcpy_window,
-                             args=(self._phone_proc,), daemon=True).start()
         self.ui_q.put(("phone_status", "ok",
                        "Scrcpy aplikasi jalan - di OBS pilih jendela "
                        "'RTMPGEN Kamera HP' pada Window Capture"))
@@ -2032,29 +2151,49 @@ class App:
                        "Di OBS: Window Capture -> pilih jendela itu."))
         return True
 
+    def phone_running(self):
+        """True bila ada proses scrcpy milik aplikasi yang masih hidup."""
+        for attr in ("_phone_proc", "_phone_audio_proc"):
+            proc = getattr(self, attr, None)
+            try:
+                if proc is not None and proc.poll() is None:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _stop_own_phone_procs(self):
+        """Hentikan proses scrcpy milik aplikasi saja (berdasarkan PID sendiri)."""
+        count = 0
+        for attr in ("_phone_proc", "_phone_audio_proc"):
+            proc = getattr(self, attr, None)
+            setattr(self, attr, None)
+            if proc is None:
+                continue
+            count += 1
+            try:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=5)
+                    except Exception:
+                        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                       capture_output=True, timeout=15, **_hidden_kwargs())
+            except Exception:
+                pass
+        return count
+
     def stop_phone_media(self):
         """Matikan HANYA proses scrcpy yang diluncurkan aplikasi (PID sendiri)."""
-        proc = getattr(self, "_phone_proc", None)
-        self._phone_proc = None
-        if proc is None:
+        if not self._stop_own_phone_procs():
             self.ui_q.put(("phone_status", "err", "Scrcpy aplikasi tidak sedang jalan"))
             return
-        try:
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except Exception:
-                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                                   capture_output=True, timeout=15, **_hidden_kwargs())
-        except Exception:
-            pass
         self.ui_q.put(("phone_status", "ok", "Scrcpy aplikasi berhenti"))
         self.ui_q.put(("log", "info",
                        "[hp] Scrcpy aplikasi dihentikan. "
                        "Proses scrcpy lain (manual) tidak disentuh."))
 
-    def _apply_icon_to_scrcpy_window(self, proc, timeout_sec=15):
+    def _apply_icon_to_scrcpy_window(self, proc, timeout_sec=15, title="RTMPGEN Kamera HP"):
         """Thread daemon: cari jendela scrcpy instance aplikasi lalu pasang ikon aplikasi.
 
         Ikon bawaan jendela scrcpy adalah ikon exe scrcpy; di sini diganti ke
@@ -2077,7 +2216,7 @@ class App:
             if proc is not None and proc.poll() is not None:
                 return
             try:
-                hwnd = user32.FindWindowW(None, "RTMPGEN Kamera HP")
+                hwnd = user32.FindWindowW(None, title)
             except Exception:
                 return
             if hwnd:
@@ -3376,7 +3515,11 @@ class PhoneMediaWindow(tk.Toplevel):
         self.abitrate_var = tk.StringVar(value=saved["audio_bitrate"])
         self.audio_buffer_var = tk.StringVar(value=saved["audio_buffer"])
         self.audio_playback_var = tk.StringVar(value=saved["audio_playback"])
+        self.split_var = tk.BooleanVar(value=(saved.get("split_av", "Ya") == "Ya"))
+        self.wireless_ip_var = tk.StringVar(value=saved.get("wireless_ip", ""))
+        self.wireless_port_var = tk.StringVar(value=saved.get("wireless_port", ""))
         self.device_var = tk.StringVar(value="")
+        self.status_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="")
 
         frm = tk.Frame(self, bg=BG)
@@ -3452,12 +3595,30 @@ class PhoneMediaWindow(tk.Toplevel):
         combo(13, self.audio_buffer_var, ["Otomatis", "50 ms", "100 ms", "200 ms"])
         lbl(14, "Putar audio di PC")
         combo(14, self.audio_playback_var, ["Ya", "Tidak"])
-        lbl(15, "Perangkat")
+        lbl(15, "Pisah video/audio")
+        ttk.Checkbutton(body, text="2 proses scrcpy terpisah (video + mic)",
+                        variable=self.split_var).grid(row=15, column=1, sticky="w", pady=2)
+        lbl(16, "Perangkat")
         self.device_box = ttk.Combobox(body, state="readonly", textvariable=self.device_var,
                                        values=[])
-        self.device_box.grid(row=15, column=1, sticky="ew", pady=2)
+        self.device_box.grid(row=16, column=1, sticky="ew", pady=2)
         ttk.Button(body, text="Refresh", style="Small.TButton",
-                   command=self._refresh_devices).grid(row=15, column=2, padx=(6, 0), pady=2)
+                   command=lambda: self._refresh_devices(auto_connect=True)).grid(
+                       row=16, column=2, padx=(6, 0), pady=2)
+        lbl(17, "IP:Port HP")
+        wireless_row = tk.Frame(body, bg=CARD)
+        wireless_row.grid(row=17, column=1, sticky="ew", pady=2)
+        ttk.Entry(wireless_row, textvariable=self.wireless_ip_var).pack(
+            side="left", fill="x", expand=True)
+        tk.Label(wireless_row, text=":", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 0))
+        ttk.Entry(wireless_row, textvariable=self.wireless_port_var, width=9).pack(
+            side="left", padx=(4, 0))
+        wireless_btns = tk.Frame(body, bg=CARD)
+        wireless_btns.grid(row=17, column=2, sticky="w", padx=(6, 0), pady=2)
+        ttk.Button(wireless_btns, text="Hubungkan", style="Small.TButton",
+                   command=self._connect_wireless).pack(side="left")
+        ttk.Button(wireless_btns, text="Cari Otomatis", style="Small.TButton",
+                   command=self._find_wireless_auto).pack(side="left", padx=(4, 0))
 
         tk.Label(inner,
                  text="Cara pakai: 1) Aktifkan USB/WiFi debugging di HP (USB disarankan). "
@@ -3467,6 +3628,10 @@ class PhoneMediaWindow(tk.Toplevel):
                       "lalu klik Mulai. Di OBS tambahkan Window Capture lalu pilih jendela "
                       "'RTMPGEN Kamera HP'; untuk mic HP tangkap audio instance ini di OBS "
                       "(Application Audio Capture: scrcpy) dan pakai headset agar tidak feedback. "
+                      "Centang 'Pisah video/audio' bila ingin seperti Ninja: dua proses terpisah "
+                      "— video di Window Capture 'RTMPGEN Kamera HP Video' dan mic di "
+                      "Application Audio Capture 'RTMPGEN Kamera HP Mic', masing-masing bisa "
+                      "dimute/diatur sendiri di OBS. "
                       "AWB/fokus/exposure tetap otomatis dari Android (scrcpy tidak membuka "
                       "kontrol manual AWB); tombol Daftar menampilkan kamera & ukuran valid "
                       "dari HP ke LOG utama. Aplikasi tetap berjalan normal walau belum ada "
@@ -3499,9 +3664,97 @@ class PhoneMediaWindow(tk.Toplevel):
             pass
 
     # ---------- perangkat & tools ----------
-    def _refresh_devices(self):
+    def _save_current(self):
+        try:
+            save_phone_settings(self._current_settings())
+        except Exception:
+            pass
+
+    def _auto_connect_wireless(self, adb):
+        """Hubungkan endpoint WiFi-ADB yang ditemukan (mDNS/IP tersimpan).
+
+        Port wireless debugging berubah tiap restart HP/wireless dimatikan;
+        nama layanan mDNS-nya tetap, jadi endpoint terbaru ditemukan dari
+        `adb mdns services` tanpa perlu menghapal port baru.
+        """
+        try:
+            current = {serial for serial, _st, _m in adb_devices(adb)}
+        except Exception:
+            current = set()
+        candidates = [(host, str(port)) for _n, host, port in adb_mdns_services(adb)]
+        ip = self.wireless_ip_var.get().strip()
+        port = self.wireless_port_var.get().strip()
+        if ip and port.isdigit():
+            candidates.append((ip, port))
+        seen = set()
+        for host, port in candidates:
+            if (host, port) in seen:
+                continue
+            seen.add((host, port))
+            endpoint = _format_endpoint(host, port)
+            if endpoint in current:
+                self.wireless_ip_var.set(host)
+                self.wireless_port_var.set(port)
+                return
+            if adb_connect(adb, endpoint):
+                self.wireless_ip_var.set(host)
+                self.wireless_port_var.set(port)
+                self._save_current()
+                return
+
+    def _connect_wireless(self):
+        """Hubungkan manual ke IP:Port yang diketik di panel."""
+        ip = self.wireless_ip_var.get().strip()
+        port = self.wireless_port_var.get().strip()
+        if not ip or not port.isdigit() or not (1 <= int(port) <= 65535):
+            self.status_var.set("Isi IP HP dan Port yang benar dulu "
+                                "(mis. 192.168.1.10 : 37123)")
+            return
+        adb = find_adb_exe()
+        if not adb:
+            self.status_var.set("ADB belum ada - klik Unduh Tools dulu")
+            return
+        endpoint = _format_endpoint(ip, port)
+        self.status_var.set(f"Menghubungkan ke {endpoint} ...")
+        self.update_idletasks()
+        connected = adb_connect(adb, endpoint)
+        if connected:
+            self._save_current()
+        self._refresh_devices()
+        if connected:
+            self.status_var.set(f"Terhubung ke {endpoint}")
+        else:
+            self.status_var.set(f"Gagal terhubung ke {endpoint} - cek IP/port, "
+                                "wireless debugging aktif & LAN yang sama")
+
+    def _find_wireless_auto(self):
+        """Cari otomatis endpoint WiFi-ADB via mDNS lalu hubungkan (thread)."""
+        adb = find_adb_exe()
+        if not adb:
+            self.status_var.set("ADB belum ada - klik Unduh Tools dulu")
+            return
+        self.status_var.set("Mencari perangkat WiFi-ADB (mDNS) ...")
+        threading.Thread(target=self._find_wireless_worker, args=(adb,),
+                         daemon=True).start()
+
+    def _find_wireless_worker(self, adb):
+        for _name, host, port in adb_mdns_services(adb):
+            endpoint = _format_endpoint(host, port)
+            if adb_connect(adb, endpoint):
+                self.app.ui_q.put(("phone_endpoint", host, str(port)))
+                self.app.ui_q.put(("phone_status", "ok", f"Terhubung ke {endpoint}"))
+                self.app.ui_q.put(("phone_refresh", "", ""))
+                return
+        self.app.ui_q.put(
+            ("phone_status", "err",
+             "Tidak ada perangkat WiFi-ADB ditemukan via mDNS - aktifkan "
+             "Wireless debugging & LAN yang sama, atau isi IP:Port manual"))
+
+    def _refresh_devices(self, auto_connect=False):
         adb = find_adb_exe()
         scr = find_scrcpy_exe()
+        if adb and auto_connect:
+            self._auto_connect_wireless(adb)
         devices = adb_devices(adb) if adb else []
         running = running_scrcpy_serials()
         self._device_serials = []
@@ -3546,8 +3799,7 @@ class PhoneMediaWindow(tk.Toplevel):
 
     def _sync_buttons(self):
         try:
-            proc = getattr(self.app, "_phone_proc", None)
-            running = proc is not None and proc.poll() is None
+            running = bool(self.app.phone_running())
         except Exception:
             running = False
         try:
@@ -3570,7 +3822,10 @@ class PhoneMediaWindow(tk.Toplevel):
                 "audio_codec": self.audio_codec_var.get(),
                 "audio_bitrate": self.abitrate_var.get(),
                 "audio_buffer": self.audio_buffer_var.get(),
-                "audio_playback": self.audio_playback_var.get()}
+                "audio_playback": self.audio_playback_var.get(),
+                "split_av": "Ya" if self.split_var.get() else "Tidak",
+                "wireless_ip": self.wireless_ip_var.get().strip(),
+                "wireless_port": self.wireless_port_var.get().strip()}
 
     def _start_phone(self):
         serial = self._selected_serial()
@@ -3591,7 +3846,8 @@ class PhoneMediaWindow(tk.Toplevel):
             camera_zoom=settings["camera_zoom"], camera_torch=settings["camera_torch"],
             camera_high_speed=settings["camera_high_speed"],
             audio_codec=settings["audio_codec"], audio_buffer=settings["audio_buffer"],
-            audio_playback=settings["audio_playback"])
+            audio_playback=settings["audio_playback"],
+            split_av=settings["split_av"] == "Ya")
         self._sync_buttons()
 
     def _list_cameras(self):

@@ -20,6 +20,9 @@ tidak perlu STB.
   Sumber audio (Mic HP, Mic + Kurangi Noise berbasis voice-communication Android,
   Mic Voice Recognition, Mic Camcorder, Suara HP, Tanpa suara), codec/bitrate/buffer
   audio, dan putar-tidak audio di PC (semua tersimpan otomatis), lalu Mulai/Stop.
+  Field IP:Port HP + tombol Hubungkan/Cari Otomatis menemukan endpoint WiFi-ADB
+  terbaru via mDNS (port berubah tiap restart HP/wireless dimatikan) dan menyimpannya;
+  tombol Refresh juga auto-connect ke endpoint terbaru.
   Area setting panel bisa discroll (mouse wheel/scrollbar) dan tombol
   Mulai/Stop/Unduh/Tutup selalu terlihat di bawah.
   AWB/fokus/exposure tetap otomatis dari Android karena scrcpy tidak membuka kontrol
