@@ -314,7 +314,7 @@ PHONE_SETTING_DEFAULTS = {"video": "Kamera", "facing": "Belakang", "camera_id": 
                           "audio_source": "Mic HP", "audio_codec": "Otomatis",
                           "audio_bitrate": "128K", "audio_buffer": "Otomatis",
                           "audio_playback": "Ya", "split_av": "Tidak", "phone_preview": "Ya",
-                          "preview_toolbar": "Ya",
+                          "preview_toolbar": "Ya", "mic_sensitivity": "Normal",
                           "wireless_ip": "", "wireless_port": ""}
 
 
@@ -578,6 +578,35 @@ MIC_FILTER_CHAIN = [
       "output_gain": 5.0, "sidechain_source": "none"}),
     ("RTMPGEN Limiter", "limiter_filter", {"threshold": -3.0, "release_time": 60}),
 ]
+# Sensitivitas mic: dari jauh level suara kecil sehingga Noise Gate menutup
+# (terasa "harus dekat"). Preset "Sensitif (jauh)" menurunkan ambang gate dan
+# menambah gain, "Bersih maksimal" untuk bicara dekat.
+MIC_SENSITIVITY = {
+    "Normal": {"gate": {"close_threshold": -45.0, "open_threshold": -35.0,
+                        "attack_time": 10, "hold_time": 200, "release_time": 150},
+               "gain": 5.0},
+    "Sensitif (jauh)": {"gate": {"close_threshold": -60.0, "open_threshold": -50.0,
+                                 "attack_time": 5, "hold_time": 350, "release_time": 250},
+                        "gain": 14.0},
+    "Bersih maksimal (dekat)": {"gate": {"close_threshold": -38.0, "open_threshold": -28.0,
+                                        "attack_time": 10, "hold_time": 150,
+                                        "release_time": 120},
+                               "gain": 3.0},
+}
+
+
+def mic_filter_chain(sensitivity="Normal"):
+    """Rantai filter mic sesuai sensitivitas (lihat MIC_SENSITIVITY)."""
+    preset = MIC_SENSITIVITY.get(sensitivity, MIC_SENSITIVITY["Normal"])
+    chain = []
+    for name, kind, settings in MIC_FILTER_CHAIN:
+        settings = dict(settings)
+        if name == "RTMPGEN Noise Gate":
+            settings.update(preset["gate"])
+        elif name == "RTMPGEN Compressor":
+            settings["output_gain"] = preset["gain"]
+        chain.append((name, kind, settings))
+    return chain
 
 
 def obs_ws_password():
@@ -648,9 +677,10 @@ def _obs_pick_audio_source(inputs):
     return capture[0]["inputName"] if capture else None
 
 
-def setup_obs_mic_filters(source_name=None):
+def setup_obs_mic_filters(source_name=None, sensitivity="Normal"):
     """Pasang/perbarui rantai filter mic di OBS lewat obs-websocket.
 
+    sensitivity: kunci MIC_SENSITIVITY (Normal / Sensitif (jauh) / Bersih maksimal).
     Mengembalikan daftar baris log untuk panel LOG aplikasi.
     """
     answer = obs_ws_call([("GetInputList", None)])[0]
@@ -665,7 +695,7 @@ def setup_obs_mic_filters(source_name=None):
     names = {f.get("filterName") for f in
              ((existing.get("responseData") or {}).get("filters") or [])}
     requests, planned = [], []
-    for name, kind, settings in MIC_FILTER_CHAIN:
+    for name, kind, settings in mic_filter_chain(sensitivity):
         if name in names:
             requests.append(("SetSourceFilterSettings",
                              {"sourceName": source, "filterName": name,
@@ -681,7 +711,8 @@ def setup_obs_mic_filters(source_name=None):
     for (name, action), res in zip(planned, results):
         ok = (res.get("requestStatus") or {}).get("result")
         lines.append(f"[obs]   {name}: {action} {'OK' if ok else 'GAGAL'}")
-    lines.append("[obs] Urutan filter: Noise Suppress -> Noise Gate -> Compressor -> Limiter. "
+    lines.append(f"[obs] Sensitivitas mic: {sensitivity} - "
+                 "Urutan filter: Noise Suppress -> Noise Gate -> Compressor -> Limiter. "
                  "Atur volume di mixer OBS, dan pakai headset agar tidak feedback.")
     return lines
 
@@ -2653,13 +2684,14 @@ class App:
             self._phone_mic_muted = not self._phone_mic_muted
         return self._phone_mic_muted
 
-    def setup_obs_mic_filters(self):
+    def setup_obs_mic_filters(self, sensitivity="Normal"):
         """Thread: pasang rantai filter mic OBS untuk suara jernih tanpa suara luar."""
-        threading.Thread(target=self._obs_filters_worker, daemon=True).start()
+        threading.Thread(target=self._obs_filters_worker, args=(sensitivity,),
+                         daemon=True).start()
 
-    def _obs_filters_worker(self):
+    def _obs_filters_worker(self, sensitivity="Normal"):
         try:
-            lines = setup_obs_mic_filters()
+            lines = setup_obs_mic_filters(sensitivity=sensitivity)
             for line in lines:
                 self.ui_q.put(("log", "say" if line.endswith("OK") else "info", line))
             self.ui_q.put(("phone_status", "ok",
@@ -3962,6 +3994,7 @@ class PhoneMediaWindow(tk.Toplevel):
         self.preview_var = tk.BooleanVar(value=(saved.get("phone_preview", "Ya") == "Ya"))
         self.wireless_ip_var = tk.StringVar(value=saved.get("wireless_ip", ""))
         self.wireless_port_var = tk.StringVar(value=saved.get("wireless_port", ""))
+        self.sens_var = tk.StringVar(value=saved.get("mic_sensitivity", "Normal"))
         self.device_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="")
@@ -4063,6 +4096,12 @@ class PhoneMediaWindow(tk.Toplevel):
                    command=self._connect_wireless).pack(side="left")
         ttk.Button(wireless_btns, text="Cari Otomatis", style="Small.TButton",
                    command=self._find_wireless_auto).pack(side="left", padx=(4, 0))
+        lbl(19, "Sensitivitas mic")
+        combo(19, self.sens_var, list(MIC_SENSITIVITY.keys()))
+        tk.Label(body, text="Sensitif (jauh): gate lebih terbuka + gain besar; "
+                            "Bersih maksimal: untuk bicara dekat.",
+                 bg=CARD, fg=MUTED, font=("Segoe UI", 8), anchor="w").grid(
+                     row=20, column=1, sticky="w", pady=(0, 2))
 
         tk.Label(inner,
                  text="Cara pakai: 1) Aktifkan USB/WiFi debugging di HP (USB disarankan). "
@@ -4272,6 +4311,7 @@ class PhoneMediaWindow(tk.Toplevel):
                 "audio_bitrate": self.abitrate_var.get(),
                 "audio_buffer": self.audio_buffer_var.get(),
                 "audio_playback": self.audio_playback_var.get(),
+                "mic_sensitivity": self.sens_var.get(),
                 "split_av": "Tidak",
                 "phone_preview": "Ya" if self.preview_var.get() else "Tidak",
                 "wireless_ip": self.wireless_ip_var.get().strip(),
@@ -4346,7 +4386,7 @@ class PhoneMediaWindow(tk.Toplevel):
     def _setup_obs_filters(self):
         """Pasang filter mic OBS (Noise Suppress/Gate/Compressor/Limiter)."""
         self.status_var.set("memasang filter mic di OBS ...")
-        self.app.setup_obs_mic_filters()
+        self.app.setup_obs_mic_filters(self.sens_var.get())
 
     def _download_tools(self):
         if self._downloading:

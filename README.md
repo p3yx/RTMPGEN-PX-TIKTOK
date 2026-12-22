@@ -44,6 +44,8 @@ tidak perlu STB.
   obs-websocket: Noise Suppress (RNNoise) → Noise Gate → Compressor (4:1, -20 dB)
   → Limiter, pada source mic HP. Suara luar tertahan di gate, level dirapikan
   kompresor; atur volume akhir di mixer OBS dan pakai headset.
+  Dropdown **Sensitivitas mic** menyesuaikan ambang gate + gain: `Normal`,
+  `Sensitif (jauh)` (bicara dari jarak jauh tetap terbaca), `Bersih maksimal (dekat)`.
   Satu proses scrcpy saja untuk video+audio — pisahkan di OBS lewat Window Capture
   (gambar) + Application Audio Capture (mic); dua proses pada HP yang sama bentrok
   di server scrcpy dan membuat jendela dobel.
