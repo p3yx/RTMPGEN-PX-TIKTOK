@@ -15,9 +15,15 @@ tidak perlu STB.
   (ffmpeg 2 detik), tutup room lewat API, arsipkan `last_stream.json` lama.
 - **Kamera/Mic HP via ADB** — tombol **Kamera HP** membuka panel setup langsung di aplikasi:
   unduh ADB+scrcpy resmi ke folder `rtmp-pc\tools` (instance aplikasi sendiri), pilih
-  perangkat ADB (USB/WiFi debugging), atur Video/Kamera/Kualitas (480p/720p/1080p/Otomatis)/FPS/
-  bitrate video + Sumber audio (Mic HP/Suara HP/Tanpa suara) dan bitrate audio
-  (tersimpan otomatis), lalu Mulai/Stop.
+  perangkat ADB (USB/WiFi debugging), atur Video/Kamera/ID kamera/Kualitas
+  (480p/720p/1080p/Otomatis)/FPS/bitrate video/zoom/senter/mode cepat/rasio +
+  Sumber audio (Mic HP, Mic + Kurangi Noise berbasis voice-communication Android,
+  Mic Voice Recognition, Mic Camcorder, Suara HP, Tanpa suara), codec/bitrate/buffer
+  audio, dan putar-tidak audio di PC (semua tersimpan otomatis), lalu Mulai/Stop.
+  AWB/fokus/exposure tetap otomatis dari Android karena scrcpy tidak membuka kontrol
+  manualnya; tombol Daftar menampilkan kamera & ukuran valid dari HP ke LOG.
+  Tanpa scrcpy/ADB terpasang pun aplikasi tetap berjalan normal (TTS/RTMP/AI) —
+  panel Kamera HP tinggal klik Unduh Tools untuk memasang salinan aplikasi sendiri.
   Jendela instance aplikasi berjudul `RTMPGEN Kamera HP` untuk dipilih di OBS
   Window Capture. Stop hanya mematikan proses milik aplikasi — scrcpy lain yang sedang
   jalan tidak disentuh.

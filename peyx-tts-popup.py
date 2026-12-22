@@ -248,21 +248,31 @@ def scrcpy_help_text(scrcpy):
 
 
 PHONE_QUALITIES = {"Otomatis": None, "480p": "640x480", "720p": "1280x720", "1080p": "1920x1080"}
-PHONE_SETTING_DEFAULTS = {"video": "Kamera", "facing": "Belakang", "quality": "720p",
-                          "fps": "30", "video_bitrate": "8M", "audio_source": "Mic HP",
-                          "audio_bitrate": "128K"}
+PHONE_SETTING_DEFAULTS = {"video": "Kamera", "facing": "Belakang", "camera_id": "Otomatis",
+                          "quality": "720p", "fps": "30", "video_bitrate": "8M",
+                          "camera_zoom": "1.0", "camera_torch": "Mati",
+                          "camera_high_speed": "Mati", "camera_ar": "Otomatis",
+                          "audio_source": "Mic HP", "audio_codec": "Otomatis",
+                          "audio_bitrate": "128K", "audio_buffer": "Otomatis",
+                          "audio_playback": "Ya"}
 
 
 def build_scrcpy_args(scrcpy, serial, video, facing, quality="720p", fps="30",
                       video_bitrate="8M", audio_source="Mic HP", audio_bitrate="128K",
-                      help_text=None):
+                      camera_id="Otomatis", camera_ar="Otomatis", camera_zoom="1.0",
+                      camera_torch="Mati", camera_high_speed="Mati",
+                      audio_codec="Otomatis", audio_buffer="Otomatis",
+                      audio_playback="Ya", help_text=None):
     """Argumen instance scrcpy MILIK aplikasi (judul jendela khusus).
 
     Judul 'RTMPGEN Kamera HP' membuat instance aplikasi tampil sebagai sumber
     terpisah di OBS Window Capture dari scrcpy manual pengguna.
     video: 'Kamera' | 'Tanpa video'. Nilai mode lama ('Kamera + Mic',
     'Kamera saja', 'Mic saja') tetap diterima dan dipetakan.
-    audio_source: 'Mic HP' | 'Suara HP' | 'Tanpa suara'.
+    audio_source: 'Mic HP' | 'Mic + Kurangi Noise' (mic-voice-communication:
+    memanfaatkan echo cancellation/AGC bawaan Android) | 'Mic Voice
+    Recognition' | 'Mic Camcorder' | 'Suara HP' | 'Tanpa suara'.
+    AWB/fokus/exposure tidak punya flag di scrcpy: tetap otomatis dari Android.
     Flag yang tidak didukung versi scrcpy dilewati diam-diam.
     """
     if video == "Kamera + Mic":
@@ -283,13 +293,23 @@ def build_scrcpy_args(scrcpy, serial, video, facing, quality="720p", fps="30",
             args += ["--video-source=camera"]
         elif "--camera" in help_text:
             args.append("--camera")
+        if camera_id and camera_id != "Otomatis" and "--camera-id" in help_text:
+            args.append(f"--camera-id={camera_id}")
         if "--camera-facing" in help_text:
             args.append(f"--camera-facing={'front' if facing == 'Depan' else 'back'}")
         size = PHONE_QUALITIES.get(quality)
         if size and "--camera-size" in help_text:
             args.append(f"--camera-size={size}")
+        if camera_ar and camera_ar != "Otomatis" and "--camera-ar" in help_text:
+            args.append(f"--camera-ar={str(camera_ar).lower()}")
         if fps and fps != "Otomatis" and "--camera-fps" in help_text:
             args.append(f"--camera-fps={fps}")
+        if camera_zoom and str(camera_zoom) != "1.0" and "--camera-zoom" in help_text:
+            args.append(f"--camera-zoom={camera_zoom}")
+        if camera_torch == "Nyala" and "--camera-torch" in help_text:
+            args.append("--camera-torch")
+        if camera_high_speed == "Nyala" and "--camera-high-speed" in help_text:
+            args.append("--camera-high-speed")
         if video_bitrate:
             if "--video-bit-rate" in help_text:
                 args.append(f"--video-bit-rate={video_bitrate}")
@@ -301,14 +321,26 @@ def build_scrcpy_args(scrcpy, serial, video, facing, quality="720p", fps="30",
         if "--no-audio" in help_text:
             args.append("--no-audio")
     elif audio_source:
-        source = "mic" if audio_source == "Mic HP" else "playback"
-        if "--audio-source" in help_text:
+        sources = {"Mic HP": "mic",
+                   "Mic + Kurangi Noise": "mic-voice-communication",
+                   "Mic Voice Recognition": "mic-voice-recognition",
+                   "Mic Camcorder": "mic-camcorder",
+                   "Suara HP": "playback"}
+        source = sources.get(audio_source)
+        if source and "--audio-source" in help_text:
             args.append(f"--audio-source={source}")
+        if audio_codec and audio_codec != "Otomatis" and "--audio-codec" in help_text:
+            args.append(f"--audio-codec={str(audio_codec).lower()}")
         if audio_bitrate:
             if "--audio-bit-rate" in help_text:
                 args.append(f"--audio-bit-rate={audio_bitrate}")
             elif "--audio-bitrate" in help_text:
                 args.append(f"--audio-bitrate={audio_bitrate}")
+        buffer_ms = re.sub(r"[^\d]", "", str(audio_buffer or ""))
+        if buffer_ms and buffer_ms != "0" and "--audio-buffer" in help_text:
+            args.append(f"--audio-buffer={buffer_ms}")
+        if audio_playback == "Tidak" and "--no-audio-playback" in help_text:
+            args.append("--no-audio-playback")
     return args
 
 
@@ -1713,6 +1745,14 @@ class App:
                         dlg._set_status(text, "ok" if tag == "ok" else "err")
                 except Exception:
                     pass
+        elif kind == "phone_refresh":
+            dlg = getattr(self, "_phone_media_win", None)
+            if dlg is not None:
+                try:
+                    if dlg.winfo_exists():
+                        dlg._refresh_devices()
+                except Exception:
+                    pass
         elif kind == "phone_status":
             dlg = getattr(self, "_phone_media_win", None)
             if dlg is not None:
@@ -1929,7 +1969,11 @@ class App:
         return adb_devices(adb) if adb else []
 
     def start_phone_media(self, serial, video, facing, quality="720p", fps="30",
-                          video_bitrate="8M", audio_source="Mic HP", audio_bitrate="128K"):
+                          video_bitrate="8M", audio_source="Mic HP", audio_bitrate="128K",
+                          camera_id="Otomatis", camera_ar="Otomatis", camera_zoom="1.0",
+                          camera_torch="Mati", camera_high_speed="Mati",
+                          audio_codec="Otomatis", audio_buffer="Otomatis",
+                          audio_playback="Ya"):
         """Mulai instance scrcpy MILIK aplikasi (proses manual user tidak disentuh).
 
         Mengembalikan True bila proses aplikasi berhasil diluncurkan.
@@ -1959,8 +2003,13 @@ class App:
             self.ui_q.put(("phone_status", "err",
                            f"HP sedang dipakai scrcpy lain (PID {running[serial]}) - "
                            "instance aplikasi tetap terpisah"))
-        args = build_scrcpy_args(scr, serial, video, facing, quality, fps,
-                                 video_bitrate, audio_source, audio_bitrate)
+        args = build_scrcpy_args(
+            scr, serial, video, facing, quality=quality, fps=fps,
+            video_bitrate=video_bitrate, audio_source=audio_source,
+            audio_bitrate=audio_bitrate, camera_id=camera_id, camera_ar=camera_ar,
+            camera_zoom=camera_zoom, camera_torch=camera_torch,
+            camera_high_speed=camera_high_speed, audio_codec=audio_codec,
+            audio_buffer=audio_buffer, audio_playback=audio_playback)
         self.ui_q.put(("log", "info",
                        "[hp] memulai scrcpy aplikasi: " + " ".join(args[1:])))
         try:
@@ -3301,9 +3350,9 @@ class PhoneMediaWindow(tk.Toplevel):
         self.app = app
         self.title("Kamera/Mic HP via ADB (OBS)")
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        w, h = min(640, sw - 50), min(680, sh - 90)
+        w, h = min(640, sw - 50), min(720, sh - 90)
         self.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(12, (sh - h) // 2)}")
-        self.minsize(540, 560)
+        self.minsize(560, 640)
         self.configure(bg=BG)
         set_dark_titlebar(self)
         apply_app_icon(self)
@@ -3314,11 +3363,19 @@ class PhoneMediaWindow(tk.Toplevel):
         saved = load_phone_settings()
         self.video_var = tk.StringVar(value=saved["video"])
         self.facing_var = tk.StringVar(value=saved["facing"])
+        self.camera_id_var = tk.StringVar(value=saved["camera_id"])
         self.quality_var = tk.StringVar(value=saved["quality"])
         self.fps_var = tk.StringVar(value=saved["fps"])
         self.vbitrate_var = tk.StringVar(value=saved["video_bitrate"])
+        self.zoom_var = tk.StringVar(value=saved["camera_zoom"])
+        self.torch_var = tk.StringVar(value=saved["camera_torch"])
+        self.high_speed_var = tk.StringVar(value=saved["camera_high_speed"])
+        self.ar_var = tk.StringVar(value=saved["camera_ar"])
         self.audio_source_var = tk.StringVar(value=saved["audio_source"])
+        self.audio_codec_var = tk.StringVar(value=saved["audio_codec"])
         self.abitrate_var = tk.StringVar(value=saved["audio_bitrate"])
+        self.audio_buffer_var = tk.StringVar(value=saved["audio_buffer"])
+        self.audio_playback_var = tk.StringVar(value=saved["audio_playback"])
         self.device_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="")
 
@@ -3347,32 +3404,56 @@ class PhoneMediaWindow(tk.Toplevel):
         combo(0, self.video_var, ["Kamera", "Tanpa video (mic saja)"])
         lbl(1, "Kamera")
         combo(1, self.facing_var, ["Belakang", "Depan"])
-        lbl(2, "Kualitas")
-        combo(2, self.quality_var, ["Otomatis", "480p", "720p", "1080p"])
-        lbl(3, "FPS kamera")
-        combo(3, self.fps_var, ["Otomatis", "30", "60"])
-        lbl(4, "Bitrate video")
-        combo(4, self.vbitrate_var, ["4M", "8M", "16M"])
-        lbl(5, "Sumber audio")
-        combo(5, self.audio_source_var, ["Mic HP", "Suara HP", "Tanpa suara"])
-        lbl(6, "Bitrate audio")
-        combo(6, self.abitrate_var, ["64K", "128K", "192K"])
-        lbl(7, "Perangkat")
+        lbl(2, "ID Kamera")
+        combo(2, self.camera_id_var, ["Otomatis", "0", "1", "2", "3"])
+        ttk.Button(body, text="Daftar", style="Small.TButton",
+                   command=self._list_cameras).grid(row=2, column=2, padx=(6, 0), pady=2)
+        lbl(3, "Kualitas")
+        combo(3, self.quality_var, ["Otomatis", "480p", "720p", "1080p"])
+        lbl(4, "FPS kamera")
+        combo(4, self.fps_var, ["Otomatis", "30", "60"])
+        lbl(5, "Bitrate video")
+        combo(5, self.vbitrate_var, ["4M", "8M", "16M"])
+        lbl(6, "Zoom kamera")
+        combo(6, self.zoom_var, ["1.0", "1.5", "2.0", "3.0"])
+        lbl(7, "Senter")
+        combo(7, self.torch_var, ["Mati", "Nyala"])
+        lbl(8, "Mode cepat kamera")
+        combo(8, self.high_speed_var, ["Mati", "Nyala"])
+        lbl(9, "Rasio kamera")
+        combo(9, self.ar_var, ["Otomatis", "Sensor", "4:3", "16:9", "1.6"])
+        lbl(10, "Sumber audio")
+        combo(10, self.audio_source_var,
+              ["Mic HP", "Mic + Kurangi Noise", "Mic Voice Recognition",
+               "Mic Camcorder", "Suara HP", "Tanpa suara"])
+        lbl(11, "Codec audio")
+        combo(11, self.audio_codec_var, ["Otomatis", "Opus", "AAC", "FLAC", "Raw"])
+        lbl(12, "Bitrate audio")
+        combo(12, self.abitrate_var, ["64K", "128K", "192K"])
+        lbl(13, "Buffer audio")
+        combo(13, self.audio_buffer_var, ["Otomatis", "50 ms", "100 ms", "200 ms"])
+        lbl(14, "Putar audio di PC")
+        combo(14, self.audio_playback_var, ["Ya", "Tidak"])
+        lbl(15, "Perangkat")
         self.device_box = ttk.Combobox(body, state="readonly", textvariable=self.device_var,
                                        values=[])
-        self.device_box.grid(row=7, column=1, sticky="ew", pady=2)
+        self.device_box.grid(row=15, column=1, sticky="ew", pady=2)
         ttk.Button(body, text="Refresh", style="Small.TButton",
-                   command=self._refresh_devices).grid(row=7, column=2, padx=(6, 0), pady=2)
+                   command=self._refresh_devices).grid(row=15, column=2, padx=(6, 0), pady=2)
 
         tk.Label(frm,
                  text="Cara pakai: 1) Aktifkan USB/WiFi debugging di HP (USB disarankan). "
                       "2) Hubungkan HP, klik Refresh, pilih perangkat. "
-                      "3) Atur Video, Kualitas/FPS/bitrate, dan Sumber audio di atas, "
+                      "3) Atur Video/Kamera/Kualitas/FPS/bitrate dan Sumber audio di atas "
+                      "(Mic + Kurangi Noise memakai voice-communication bawaan Android), "
                       "lalu klik Mulai. Di OBS tambahkan Window Capture lalu pilih jendela "
-                      "'RTMPGEN Kamera HP'. Untuk suara mic HP tangkap audio instance ini "
-                      "di OBS (Application Audio Capture: scrcpy). "
-                      "Stop di panel ini hanya mematikan instance "
-                      "aplikasi; scrcpy manual lain tidak disentuh.",
+                      "'RTMPGEN Kamera HP'; untuk mic HP tangkap audio instance ini di OBS "
+                      "(Application Audio Capture: scrcpy) dan pakai headset agar tidak feedback. "
+                      "AWB/fokus/exposure tetap otomatis dari Android (scrcpy tidak membuka "
+                      "kontrol manual AWB); tombol Daftar menampilkan kamera & ukuran valid "
+                      "dari HP ke LOG utama. Aplikasi tetap berjalan normal walau belum ada "
+                      "scrcpy/ADB di PC — klik Unduh Tools untuk memasangnya ke folder aplikasi. "
+                      "Stop hanya mematikan instance aplikasi; scrcpy manual lain tidak disentuh.",
                  bg=BG, fg=MUTED, font=("Segoe UI", 8), anchor="w", justify="left",
                  wraplength=600).pack(fill="x", pady=(0, 6))
 
@@ -3422,7 +3503,8 @@ class PhoneMediaWindow(tk.Toplevel):
         if not adb or not scr:
             self.status_var.set(
                 f"Tools belum lengkap (ADB: {'ada' if adb else 'tidak ditemukan'}, "
-                f"scrcpy: {'ada' if scr else 'tidak ditemukan'}) - klik Unduh Tools")
+                f"scrcpy: {'ada' if scr else 'tidak ditemukan'}) - klik Unduh Tools "
+                f"(tanpanya aplikasi tetap bisa dipakai normal: TTS/RTMP/AI jalan terus)")
         elif not devices:
             self.status_var.set("ADB siap - hubungkan HP (USB debugging), lalu Refresh")
         elif first_ok is None:
@@ -3454,10 +3536,17 @@ class PhoneMediaWindow(tk.Toplevel):
     # ---------- aksi ----------
     def _current_settings(self):
         return {"video": self.video_var.get(), "facing": self.facing_var.get(),
+                "camera_id": self.camera_id_var.get(),
                 "quality": self.quality_var.get(), "fps": self.fps_var.get(),
                 "video_bitrate": self.vbitrate_var.get(),
+                "camera_zoom": self.zoom_var.get(), "camera_torch": self.torch_var.get(),
+                "camera_high_speed": self.high_speed_var.get(),
+                "camera_ar": self.ar_var.get(),
                 "audio_source": self.audio_source_var.get(),
-                "audio_bitrate": self.abitrate_var.get()}
+                "audio_codec": self.audio_codec_var.get(),
+                "audio_bitrate": self.abitrate_var.get(),
+                "audio_buffer": self.audio_buffer_var.get(),
+                "audio_playback": self.audio_playback_var.get()}
 
     def _start_phone(self):
         serial = self._selected_serial()
@@ -3471,9 +3560,52 @@ class PhoneMediaWindow(tk.Toplevel):
             pass
         video = "Tanpa video" if settings["video"].startswith("Tanpa") else "Kamera"
         self.app.start_phone_media(
-            serial, video, settings["facing"], settings["quality"], settings["fps"],
-            settings["video_bitrate"], settings["audio_source"], settings["audio_bitrate"])
+            serial, video, settings["facing"], quality=settings["quality"],
+            fps=settings["fps"], video_bitrate=settings["video_bitrate"],
+            audio_source=settings["audio_source"], audio_bitrate=settings["audio_bitrate"],
+            camera_id=settings["camera_id"], camera_ar=settings["camera_ar"],
+            camera_zoom=settings["camera_zoom"], camera_torch=settings["camera_torch"],
+            camera_high_speed=settings["camera_high_speed"],
+            audio_codec=settings["audio_codec"], audio_buffer=settings["audio_buffer"],
+            audio_playback=settings["audio_playback"])
         self._sync_buttons()
+
+    def _list_cameras(self):
+        scr = find_scrcpy_exe()
+        if not scr:
+            self.status_var.set("Scrcpy belum ada - klik Unduh Tools dulu")
+            return
+        serial = self._selected_serial()
+        camera_id = self.camera_id_var.get()
+        self.status_var.set("Mengambil daftar kamera HP ...")
+        threading.Thread(target=self._list_cameras_worker,
+                         args=(scr, serial, camera_id), daemon=True).start()
+
+    def _list_cameras_worker(self, scr, serial, camera_id):
+        def run(extra, title):
+            cmd = [scr]
+            if serial:
+                cmd.append(f"--serial={serial}")
+            cmd += extra
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30,
+                                      **_hidden_kwargs())
+                lines = ((proc.stdout or "") + (proc.stderr or "")).splitlines()
+            except Exception as exc:
+                lines = [f"error: {exc}"]
+            self.app.ui_q.put(("log", "info", f"[hp-kamera] {title}"))
+            for line in lines:
+                if line.strip():
+                    self.app.ui_q.put(("log", "info",
+                                       "[hp-kamera] " + line.strip()[:300]))
+
+        run(["--list-cameras"], "Daftar kamera:")
+        extra = ["--list-camera-sizes"]
+        if camera_id and camera_id != "Otomatis":
+            extra.append(f"--camera-id={camera_id}")
+        run(extra, "Ukuran kamera valid:")
+        self.app.ui_q.put(("phone_status", "ok",
+                           "Daftar kamera/ukuran ada di panel LOG utama"))
 
     def _stop_phone(self):
         self.app.stop_phone_media()
@@ -3494,6 +3626,7 @@ class PhoneMediaWindow(tk.Toplevel):
                                f"[hp] Tools siap di folder aplikasi: adb={adb} | scrcpy={scr}"))
             self.app.ui_q.put(("phone_status", "ok",
                                "Tools siap - klik Refresh perangkat"))
+            self.app.ui_q.put(("phone_refresh", "", ""))
         except Exception as exc:
             self.app.ui_q.put(("log", "error", f"[hp] Unduh tools gagal: {exc}"))
             self.app.ui_q.put(("phone_status", "err", f"Unduh gagal: {exc}"))
