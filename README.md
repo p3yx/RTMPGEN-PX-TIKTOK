@@ -39,7 +39,10 @@ tidak perlu STB.
   panel Kamera HP tinggal klik Unduh Tools untuk memasang salinan aplikasi sendiri.
   Jendela instance aplikasi berjudul `RTMPGEN Kamera HP` untuk dipilih di OBS
   Window Capture. Stop hanya mematikan proses milik aplikasi — scrcpy lain yang sedang
-  jalan tidak disentuh. Output scrcpy direkam ke `rtmp-pc\scrcpy-app-*.log` dan
+  jalan tidak disentuh. Proses scrcpy anak terikat job object Windows (kill-on-close)
+  sehingga ikut mati saat aplikasi ditutup, termasuk bila ditutup paksa; scrcpy yatim
+  dari instance lama dibersihkan otomatis saat aplikasi dibuka.
+  Output scrcpy direkam ke `rtmp-pc\scrcpy-app-*.log` dan
   kegagalan awal dilaporkan ke LOG; khusus "Camera configuration error", video
   otomatis dicoba ulang tanpa mode kecepatan tinggi. Video tampil di jendela
   preview khusus aplikasi (bukan jendela scrcpy lepas) dengan toolbar sendiri:

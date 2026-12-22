@@ -119,6 +119,128 @@ def rtmp_file(name):
 
 PHONE_TOOLS_DIRNAME = "tools"  # subfolder rtmp-pc: instalasi ADB/scrcpy milik aplikasi sendiri
 
+_KILL_JOB = None
+
+
+def _ensure_kill_job():
+    """Job object Windows 'kill on close' agar proses scrcpy ikut mati bila
+    aplikasi ditutup (termasuk saat di-kill paksa). None di non-Windows."""
+    global _KILL_JOB
+    if os.name != "nt":
+        return None
+    if _KILL_JOB is not None:
+        return _KILL_JOB
+    try:
+        import ctypes
+
+        class BasicLimit(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class IoCounters(ctypes.Structure):
+            _fields_ = [("ReadOperationCount", ctypes.c_uint64),
+                        ("WriteOperationCount", ctypes.c_uint64),
+                        ("OtherOperationCount", ctypes.c_uint64),
+                        ("ReadTransferCount", ctypes.c_uint64),
+                        ("WriteTransferCount", ctypes.c_uint64),
+                        ("OtherTransferCount", ctypes.c_uint64)]
+
+        class ExtendedLimit(ctypes.Structure):
+            _fields_ = [("BasicLimitInformation", BasicLimit),
+                        ("IoInfo", IoCounters),
+                        ("ProcessMemoryLimit", ctypes.c_size_t),
+                        ("JobMemoryLimit", ctypes.c_size_t),
+                        ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                        ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+        kernel32 = ctypes.windll.kernel32
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        job = kernel32.CreateJobObjectW(None, None)
+        if not job:
+            return None
+        info = ExtendedLimit()
+        info.BasicLimitInformation.LimitFlags = 0x2000  # KILL_ON_JOB_CLOSE
+        kernel32.SetInformationJobObject(ctypes.c_void_p(job), 9,
+                                         ctypes.byref(info), ctypes.sizeof(info))
+        _KILL_JOB = job
+        return job
+    except Exception:
+        return None
+
+
+def _assign_to_kill_job(proc):
+    """Masukkan proses anak ke job kill-on-close (best-effort)."""
+    if os.name != "nt" or proc is None:
+        return False
+    try:
+        import ctypes
+        job = _ensure_kill_job()
+        if not job:
+            return False
+        handle = int(proc._handle)
+        return bool(ctypes.windll.kernel32.AssignProcessToJobObject(
+            ctypes.c_void_p(job), ctypes.c_void_p(handle)))
+    except Exception:
+        return False
+
+
+def sweep_orphan_scrcpy():
+    """Matikan scrcpy milik aplikasi yang induknya sudah mati (sisa instance lama).
+
+    Hanya proses dengan judul jendela RTMPGEN dan induk yang sudah tidak ada;
+    scrcpy manual atau milik aplikasi yang masih berjalan tidak disentuh.
+    Mengembalikan daftar PID yang dimatikan.
+    """
+    killed = []
+    try:
+        ps = ("Get-CimInstance Win32_Process -Filter \"Name='scrcpy.exe'\" | "
+              "ForEach-Object { \"$($_.ProcessId)|$($_.ParentProcessId)|$($_.CommandLine)\" }")
+        proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                              capture_output=True, text=True, timeout=20,
+                              **_hidden_kwargs())
+        for line in (proc.stdout or "").splitlines():
+            parts = line.split("|", 2)
+            if len(parts) != 3 or not parts[0].strip().isdigit():
+                continue
+            scrcpy_pid, parent_pid, cmdline = (int(parts[0].strip()), parts[1].strip(),
+                                              parts[2])
+            if "--window-title=RTMPGEN Kamera HP" not in cmdline:
+                continue
+            if parent_pid.isdigit() and parent_pid != "0" and \
+                    GetProcessAliveCheck(int(parent_pid)):
+                continue
+            subprocess.run(["taskkill", "/PID", str(scrcpy_pid), "/F"],
+                           capture_output=True, timeout=15, **_hidden_kwargs())
+            killed.append(scrcpy_pid)
+    except Exception:
+        pass
+    return killed
+
+
+def GetProcessAliveCheck(pid):
+    """True bila proses dengan pid itu masih hidup (Windows)."""
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+        if not handle:
+            return False
+        code = ctypes.c_ulong(0)
+        kernel32.GetExitCodeProcess(ctypes.c_void_p(handle), ctypes.byref(code))
+        kernel32.CloseHandle(ctypes.c_void_p(handle))
+        return code.value == 259  # STILL_ACTIVE
+    except Exception:
+        return False
+
 
 def phone_tools_dir():
     """Folder tools aplikasi sendiri (terpisah dari scrcpy manual pengguna)."""
@@ -1708,6 +1830,9 @@ class App:
         # Bila dibuka saat live sudah berjalan: lanjut pantau, jangan generate key baru.
         self.root.after(1500, lambda: threading.Thread(
             target=self._resume_after_startup, daemon=True).start())
+        # Bersihkan scrcpy yatim dari instance aplikasi lama (induk sudah mati).
+        self.root.after(2500, lambda: threading.Thread(
+            target=self._sweep_orphans, daemon=True).start())
         threading.Thread(target=self._watch_inbox, daemon=True).start()
         self._styles()
         self._build()
@@ -2335,6 +2460,13 @@ class App:
         except Exception:
             return ""
 
+    def _sweep_orphans(self):
+        killed = sweep_orphan_scrcpy()
+        if killed:
+            self.ui_q.put(("log", "info",
+                           f"[hp] Membersihkan {len(killed)} proses scrcpy yatim dari "
+                           f"instance lama (PID {', '.join(map(str, killed))})."))
+
     def _log_resume(self, message):
         """Catat hasil cek resume ke LOG panel dan rtmp-pc\\resume.log (diagnosa)."""
         try:
@@ -2517,6 +2649,7 @@ class App:
             return None
         if fh:
             self._phone_log_handles.append(fh)
+        _assign_to_kill_job(proc)
         if sys.platform == "win32":
             title = next((a.split("=", 1)[1] for a in args
                           if a.startswith("--window-title=")),
