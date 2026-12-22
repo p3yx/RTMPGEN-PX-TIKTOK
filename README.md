@@ -62,7 +62,8 @@ tidak perlu STB.
    di kartu kontrol, pilih model di dropdown **Agent**, klik **Simpan AI**, lalu
    **Tes** untuk memastikan endpoint menjawab. Tersimpan ke `rtmp-pc\ai_server.json`
    dan langsung berlaku tanpa restart.
-8. Isi username TikTok → **▶ Mulai Pantau LIVE** untuk membacakan komentar.
+8. Username TikTok diisi di kartu atas. Menekan **LIVE** sudah termasuk mulai pantau
+   (generate RTMP + pantauan komentar/TTS dalam satu tombol); tidak ada tombol pantau terpisah.
 9. Selesai live: Stop Streaming di OBS, lalu tombol yang sama (**■ End Live**) di aplikasi —
    pantauan/TTS dan RTMP langsung berhenti semua.
 

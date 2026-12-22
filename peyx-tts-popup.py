@@ -1279,13 +1279,10 @@ class App:
             ttk.Checkbutton(checks, text=text, variable=var).grid(
                 row=i // 3, column=i % 3, sticky="w", padx=(0, 10), pady=1)
 
+        # Status pantauan saja: mulai/berhenti memakai satu tombol LIVE/End Live
+        # di baris RTMP bawah (sudah termasuk pantau + generate).
         btns = tk.Frame(card, bg=CARD)
         btns.pack(fill="x")
-        self.start_btn = ttk.Button(btns, text="\u25b6  Mulai Pantau LIVE",
-                                    style="Accent.TButton", command=self.start)
-        self.start_btn.pack(side="left")
-        self.stop_btn = ttk.Button(btns, text="\u25a0  Berhenti", command=self.stop, state="disabled")
-        self.stop_btn.pack(side="left", padx=(8, 0))
         self.status = tk.StringVar(value="Siap.")
         tk.Label(btns, textvariable=self.status, bg=CARD, fg=MUTED,
                  font=("Segoe UI", 8), anchor="e").pack(side="right")
@@ -1316,8 +1313,10 @@ class App:
         hasil_row.pack(fill="x", pady=(4, 0))
         tk.Label(hasil_row, text="Hasil RTMP", bg=CARD, fg=MUTED,
                  font=("Segoe UI", 8, "bold")).pack(side="left")
-        self.rtmp_url_entry = ttk.Entry(hasil_row, textvariable=self.rtmp_url_var,
-                                        state="readonly")
+        self.rtmp_url_entry = tk.Entry(hasil_row, textvariable=self.rtmp_url_var,
+                                       state="readonly", bg=FIELD, fg=FG,
+                                       insertbackground=FG, readonlybackground=FIELD,
+                                       relief="flat", highlightthickness=0)
         self.rtmp_url_entry.pack(side="left", fill="x", expand=True, padx=(8, 6))
         ttk.Button(hasil_row, text="Salin", style="Small.TButton",
                    command=self._copy_rtmp_url).pack(side="left")
@@ -1517,8 +1516,6 @@ class App:
 
     def _handle_ui(self, kind, tag, text):
         if kind == "stop":
-            self.start_btn.config(state="normal")
-            self.stop_btn.config(state="disabled")
             self.status.set("Berhenti.")
             self._set_signal("#6b7280", "OFFLINE - belum menyambung")
             self.viewers.set("")
@@ -1674,8 +1671,6 @@ class App:
         self.agent_model = self.agent_var.get()
         self.game_choice = self.game_var.get()
         self.stop_event = threading.Event()
-        self.start_btn.config(state="disabled")
-        self.stop_btn.config(state="normal")
         self.status.set(f"Menyambung ke LIVE @{user} ...")
         self.ui_q.put(("signal", "#eab308", "menyambung..."))
         self.worker = threading.Thread(target=self._run, args=(user,), daemon=True)
@@ -2729,8 +2724,10 @@ class RtmpMenu(tk.Toplevel):
         hasil_row.pack(fill="x", pady=(0, 4))
         tk.Label(hasil_row, text="Hasil RTMP", bg=BG, fg=MUTED,
                  font=("Segoe UI", 8, "bold")).pack(side="left")
-        ttk.Entry(hasil_row, textvariable=self.app.rtmp_url_var,
-                  state="readonly").pack(side="left", fill="x", expand=True, padx=(8, 6))
+        tk.Entry(hasil_row, textvariable=self.app.rtmp_url_var,
+                 state="readonly", bg=FIELD, fg=FG, insertbackground=FG,
+                 readonlybackground=FIELD, relief="flat", highlightthickness=0).pack(
+                     side="left", fill="x", expand=True, padx=(8, 6))
         ttk.Button(hasil_row, text="Salin", style="Small.TButton",
                    command=self._copy_rtmp_url).pack(side="left")
 
