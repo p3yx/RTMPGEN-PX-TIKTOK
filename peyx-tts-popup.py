@@ -4309,9 +4309,10 @@ class PhonePreviewWindow(tk.Toplevel):
         self._toolbar_frames = (bar1, bar2, self._status_label)
         self._toolbar_visible = True
 
-        self.video_frame = tk.Frame(self, bg="black", highlightthickness=1,
-                                    highlightbackground=BORDER)
-        self.video_frame.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        # Tanpa bingkai/padding: jendela scrcpy diisi penuh ke tepi jendela
+        # supaya capture OBS tidak menyisakan pinggir abu.
+        self.video_frame = tk.Frame(self, bg="black", highlightthickness=0, bd=0)
+        self.video_frame.pack(fill="both", expand=True, padx=0, pady=0)
         self._waiting = tk.Label(
             self.video_frame,
             text="Menunggu gambar kamera HP...\n"
