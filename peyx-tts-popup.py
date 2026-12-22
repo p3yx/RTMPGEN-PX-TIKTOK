@@ -316,6 +316,7 @@ PHONE_SETTING_DEFAULTS = {"video": "Kamera", "facing": "Belakang", "camera_id": 
                           "audio_playback": "Ya", "split_av": "Tidak", "phone_preview": "Ya",
                           "preview_toolbar": "Ya", "mic_sensitivity": "Normal", "mic_gate": "Tidak",
                           "mic_gain": "+6 dB", "mic_eq": "Ya",
+                          "camera_brightness": "Cerah",
                           "wireless_ip": "", "wireless_port": ""}
 
 
@@ -771,9 +772,22 @@ def setup_obs_mic_filters(source_name=None, sensitivity="Normal", use_gate=True,
 
 CAMERA_COLOR_FILTER = "RTMPGEN Kamera Cerah"
 # Koreksi warna di OBS untuk menaikkan kecerahan seperti tampilan browser/Ninja.
-CAMERA_COLOR_SETTINGS = {"brightness": 0.06, "contrast": 1.05, "gamma": 0.20,
-                         "saturation": 1.08, "hue_shift": 0.0, "opacity": 1.0,
-                         "color_multiply": 0xFFFFFFFF, "color_add": 0}
+# VDO.Ninja sendiri mengatur kecerahan lewat track.applyConstraints({brightness...})
+# pada kamera browser; scrcpy tidak membuka constraint itu, jadi padanannya
+# diterapkan di OBS dengan beberapa tingkat.
+CAMERA_BRIGHTNESS_LEVELS = {
+    "Normal": {"brightness": 0.0, "contrast": 1.0, "gamma": 0.0,
+               "saturation": 1.0, "hue_shift": 0.0, "opacity": 1.0,
+               "color_multiply": 0xFFFFFFFF, "color_add": 0},
+    "Cerah": {"brightness": 0.06, "contrast": 1.05, "gamma": 0.20,
+              "saturation": 1.08, "hue_shift": 0.0, "opacity": 1.0,
+              "color_multiply": 0xFFFFFFFF, "color_add": 0},
+    "Sangat cerah": {"brightness": 0.12, "contrast": 1.08, "gamma": 0.35,
+                     "saturation": 1.12, "hue_shift": 0.0, "opacity": 1.0,
+                     "color_multiply": 0xFFFFFFFF, "color_add": 30},
+}
+CAMERA_COLOR_SETTINGS = CAMERA_BRIGHTNESS_LEVELS["Cerah"]
+CAMERA_BRIGHTNESS_CHOICES = list(CAMERA_BRIGHTNESS_LEVELS.keys())
 
 
 def _obs_pick_camera_source(inputs, settings_map):
@@ -787,11 +801,14 @@ def _obs_pick_camera_source(inputs, settings_map):
     return None
 
 
-def setup_obs_camera_filter(source_name=None):
+def setup_obs_camera_filter(source_name=None, level="Cerah"):
     """Pasang/perbarui filter koreksi warna (lebih cerah) pada Window Capture kamera.
 
+    level: kunci CAMERA_BRIGHTNESS_LEVELS (Normal / Cerah / Sangat cerah).
     Mengembalikan daftar baris log untuk panel LOG aplikasi.
     """
+    color_settings = dict(CAMERA_BRIGHTNESS_LEVELS.get(
+        level, CAMERA_BRIGHTNESS_LEVELS["Cerah"]))
     inputs = (obs_ws_call([("GetInputList", None)])[0].get("responseData") or {}).get("inputs") or []
     source = source_name
     if not source:
@@ -813,19 +830,20 @@ def setup_obs_camera_filter(source_name=None):
     if CAMERA_COLOR_FILTER in names:
         request = ("SetSourceFilterSettings",
                    {"sourceName": source, "filterName": CAMERA_COLOR_FILTER,
-                    "filterSettings": CAMERA_COLOR_SETTINGS})
+                    "filterSettings": color_settings})
         action = "diperbarui"
     else:
         request = ("CreateSourceFilter",
                    {"sourceName": source, "filterName": CAMERA_COLOR_FILTER,
                     "filterKind": "color_filter_v2",
-                    "filterSettings": CAMERA_COLOR_SETTINGS})
+                    "filterSettings": color_settings})
         action = "ditambahkan"
     result = obs_ws_call([request])[0]
     ok = (result.get("requestStatus") or {}).get("result")
-    return [f"[obs] filter kamera '{CAMERA_COLOR_FILTER}' pada '{source}': {action} "
-            f"{'OK' if ok else 'GAGAL'}",
-            "[obs] Kecerahan/contrast/gamma saturasi sedikit dinaikkan. "
+    return [f"[obs] filter kamera '{CAMERA_COLOR_FILTER}' ({level}) pada '{source}': "
+            f"{action} {'OK' if ok else 'GAGAL'}",
+            "[obs] Koreksi warna ini padanan &brightness/&contrast VDO.Ninja "
+            "(scrcpy tidak membuka constraint kamera). "
             "Atur lebih jauh di OBS: klik kanan source -> Filters."]
 
 
@@ -1687,6 +1705,9 @@ class App:
         self._login_port = None
         self._tiktok_log = QueueLogHandler(self.ui_q)
         logging.getLogger("TikTokLive").addHandler(self._tiktok_log)
+        # Bila dibuka saat live sudah berjalan: lanjut pantau, jangan generate key baru.
+        self.root.after(1500, lambda: threading.Thread(
+            target=self._resume_after_startup, daemon=True).start())
         threading.Thread(target=self._watch_inbox, daemon=True).start()
         self._styles()
         self._build()
@@ -2175,6 +2196,15 @@ class App:
                         dlg._sync_buttons()
                 except Exception:
                     pass
+        elif kind == "rtmp_resume":
+            self._rtmp_live_active = True
+            if tag:
+                self.rtmp_url_var.set(tag)
+            self._update_live_toggle()
+            if text:
+                self._append(self.log, "info", text)
+            if not self._monitoring_active():
+                self.start()
         elif kind == "rtmp_url":
             self.rtmp_url_var.set(tag)
         elif kind == "login_done":
@@ -2290,6 +2320,31 @@ class App:
         worker = getattr(self, "worker", None)
         return bool(worker is not None and worker.is_alive())
 
+    def _detect_streaming(self, timeout=4):
+        """True bila OBS sedang streaming (dibaca dari obs-websocket)."""
+        try:
+            res = obs_ws_call([("GetStreamStatus", None)], timeout=timeout)[0]
+            return bool((res.get("responseData") or {}).get("outputActive"))
+        except Exception:
+            return False
+
+    def load_last_stream_url(self):
+        try:
+            with open(rtmp_file("last_stream.json"), encoding="utf-8") as fh:
+                return str(json.load(fh).get("fullRtmpUrl") or "")
+        except Exception:
+            return ""
+
+    def _resume_after_startup(self):
+        """Dibuka saat live berjalan: cukup pantau, key lama tetap dipakai."""
+        if not self.user_var.get().strip():
+            return
+        if not self._detect_streaming():
+            return
+        self.ui_q.put(("rtmp_resume", self.load_last_stream_url(),
+                       "Live sedang berjalan - melanjutkan pantau dengan key lama "
+                       "(tidak generate key baru)."))
+
     def _update_live_toggle(self):
         """Selaraskan satu tombol LIVE/End Live di jendela utama dan Menu RTMP."""
         text = "\u25a0 End Live" if self._rtmp_live_active else "\u25b6 LIVE"
@@ -2318,6 +2373,19 @@ class App:
             return
         if not self.user_var.get().strip():
             messagebox.showerror(APP_TITLE, "Isi username TikTok dulu.")
+            return
+        if self._detect_streaming():
+            # Live sudah jalan (mis. aplikasi dibuka ulang): lanjut key lama.
+            self._rtmp_live_active = True
+            url = self.load_last_stream_url()
+            if url:
+                self.rtmp_url_var.set(url)
+            self._update_live_toggle()
+            self.ui_q.put(("log", "info",
+                           "Live sudah berjalan - melanjutkan pantau dengan key lama "
+                           "(tidak generate key baru)."))
+            if not self._monitoring_active():
+                self.start()
             return
         self.rtmp_live_start(start_monitor=True)
 
@@ -2796,13 +2864,14 @@ class App:
             self._phone_mic_muted = not self._phone_mic_muted
         return self._phone_mic_muted
 
-    def setup_obs_camera_brightness(self):
+    def setup_obs_camera_brightness(self, level="Cerah"):
         """Thread: pasang filter koreksi warna (cerah) pada Window Capture kamera di OBS."""
-        threading.Thread(target=self._obs_camera_worker, daemon=True).start()
+        threading.Thread(target=self._obs_camera_worker, args=(level,),
+                         daemon=True).start()
 
-    def _obs_camera_worker(self):
+    def _obs_camera_worker(self, level="Cerah"):
         try:
-            lines = setup_obs_camera_filter()
+            lines = setup_obs_camera_filter(level=level)
             for line in lines:
                 self.ui_q.put(("log", "say" if line.endswith("OK") else "info", line))
             self.ui_q.put(("phone_status", "ok", "Filter kamera OBS (cerah) siap"))
@@ -4627,9 +4696,15 @@ class PhonePreviewWindow(tk.Toplevel):
                    command=lambda: self._step_zoom(1)).pack(side="left")
         ttk.Button(bar2, text="Layar Penuh", style="Small.TButton",
                    command=self._toggle_fullscreen).pack(side="left", padx=(12, 0))
-        ttk.Button(bar2, text="Cerah OBS", style="Small.TButton",
-                   command=lambda: self.app.setup_obs_camera_brightness()).pack(
-                       side="left", padx=(12, 0))
+        tk.Label(bar2, text="Cerah:", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 9)).pack(side="left", padx=(12, 2))
+        self.bright_var = tk.StringVar(
+            value=load_phone_settings().get("camera_brightness", "Cerah"))
+        bright_box = ttk.Combobox(bar2, state="readonly", width=12,
+                                  textvariable=self.bright_var,
+                                  values=CAMERA_BRIGHTNESS_CHOICES)
+        bright_box.pack(side="left")
+        bright_box.bind("<<ComboboxSelected>>", lambda _e: self._apply_brightness())
         self.toolbar_btn = ttk.Button(bar2, text="Sembunyikan Toolbar",
                                       style="Small.TButton",
                                       command=self._toggle_toolbar)
@@ -4889,6 +4964,18 @@ class PhonePreviewWindow(tk.Toplevel):
     def _toggle_mute(self):
         self.app.toggle_phone_mic_mute()
         self._sync_toolbar()
+
+    def _apply_brightness(self):
+        """Terapkan koreksi warna kamera OBS (padanan &brightness VDO.Ninja)."""
+        level = self.bright_var.get()
+        try:
+            merged = load_phone_settings()
+            merged["camera_brightness"] = level
+            save_phone_settings(merged)
+        except Exception:
+            pass
+        self.app.setup_obs_camera_brightness(level)
+        self.status_var.set(f"Kecerahan kamera OBS: {level}")
 
     def _snapshot(self):
         try:
