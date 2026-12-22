@@ -31,7 +31,9 @@ tidak perlu STB.
   panel Kamera HP tinggal klik Unduh Tools untuk memasang salinan aplikasi sendiri.
   Jendela instance aplikasi berjudul `RTMPGEN Kamera HP` untuk dipilih di OBS
   Window Capture. Stop hanya mematikan proses milik aplikasi — scrcpy lain yang sedang
-  jalan tidak disentuh.
+  jalan tidak disentuh. Output scrcpy direkam ke `rtmp-pc\scrcpy-app-*.log` dan
+  kegagalan awal dilaporkan ke LOG; khusus "Camera configuration error", video
+  otomatis dicoba ulang tanpa mode kecepatan tinggi.
 - **Login TikTok** — tombol login membuka browser Edge/Chrome ke halaman login TikTok
   dengan profil khusus. Setelah login berhasil (termasuk 2FA bila diminta), cookies
   ditangkap otomatis lewat CDP dan disimpan ke `rtmp-pc\cookies.txt`. Tidak perlu

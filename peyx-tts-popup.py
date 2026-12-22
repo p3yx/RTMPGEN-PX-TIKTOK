@@ -1340,6 +1340,9 @@ class App:
         self._phone_media_win = None
         self._phone_proc = None
         self._phone_audio_proc = None
+        self._phone_log_handles = []
+        self._phone_stopping = False
+        self._phone_generation = 0
         self._login_proc = None
         self._login_port = None
         self._tiktok_log = QueueLogHandler(self.ui_q)
@@ -2038,6 +2041,84 @@ class App:
         adb = find_adb_exe()
         return adb_devices(adb) if adb else []
 
+    def _launch_phone_proc(self, args, label, retried=False):
+        """Luncurkan satu proses scrcpy aplikasi dengan output tersimpan ke log file.
+
+        Log per label di rtmp_pc_dir (scrcpy-app-video.log / -mic.log / .log)
+        supaya kegagalan awal terlihat di LOG utama lewat watcher, bukan hilang.
+        """
+        self.ui_q.put(("log", "info",
+                       f"[hp] memulai scrcpy {label}: " + " ".join(args[1:])))
+        log_name = {"video": "scrcpy-app-video.log",
+                    "mic": "scrcpy-app-mic.log"}.get(label, "scrcpy-app.log")
+        log_path = os.path.join(rtmp_pc_dir(), log_name)
+        fh = None
+        try:
+            fh = open(log_path, "wb")
+        except Exception:
+            fh = None
+        try:
+            proc = subprocess.Popen(
+                args, stdin=subprocess.DEVNULL,
+                stdout=fh if fh else subprocess.DEVNULL,
+                stderr=subprocess.STDOUT if fh else subprocess.DEVNULL)
+        except Exception as exc:
+            if fh:
+                fh.close()
+            self.ui_q.put(("log", "error", f"[hp] Gagal memulai scrcpy {label}: {exc}"))
+            return None
+        if fh:
+            self._phone_log_handles.append(fh)
+        if sys.platform == "win32":
+            title = next((a.split("=", 1)[1] for a in args
+                          if a.startswith("--window-title=")),
+                         "RTMPGEN Kamera HP")
+            threading.Thread(target=self._apply_icon_to_scrcpy_window,
+                             args=(proc, 15, title), daemon=True).start()
+        threading.Thread(target=self._phone_exit_watcher,
+                         args=(proc, label, args, log_path, time.time(), retried,
+                               getattr(self, "_phone_generation", 0)),
+                         daemon=True).start()
+        return proc
+
+    def _phone_exit_watcher(self, proc, label, args, log_path, started_at,
+                            retried=False, generation=0):
+        """Laporkan kegagalan awal scrcpy; retry video tanpa mode kecepatan tinggi bila ditolak."""
+        try:
+            code = proc.wait()
+        except Exception:
+            return
+        if getattr(self, "_phone_stopping", False):
+            return
+        if generation != getattr(self, "_phone_generation", 0):
+            return
+        if time.time() - started_at > 20:
+            return
+        tail = ""
+        try:
+            with open(log_path, encoding="utf-8", errors="replace") as fh:
+                lines = [ln.strip() for ln in fh.read().splitlines() if ln.strip()]
+            tail = " | ".join(lines[-3:])
+        except Exception:
+            pass
+        self.ui_q.put(("log", "error",
+                       f"[hp] Scrcpy {label} keluar cepat (kode {code}). {tail[:300]}"))
+        self.ui_q.put(("phone_status", "err",
+                       f"Scrcpy {label} gagal jalan - detail di LOG utama "
+                       f"({os.path.basename(log_path)})"))
+        if (label == "video" and not retried
+                and "Camera configuration error" in tail
+                and "--camera-high-speed" in args):
+            retry_args = [a for a in args if a != "--camera-high-speed"]
+            self.ui_q.put(("log", "info",
+                           "[hp] Konfigurasi kamera ditolak perangkat - mencoba ulang "
+                           "tanpa mode kecepatan tinggi ..."))
+            new_proc = self._launch_phone_proc(retry_args, label, retried=True)
+            if new_proc is not None:
+                self._phone_proc = new_proc
+                self.ui_q.put(("phone_status", "ok",
+                               "Scrcpy video jalan (tanpa mode kecepatan tinggi) - lihat LOG"))
+
     def start_phone_media(self, serial, video, facing, quality="720p", fps="30",
                           video_bitrate="8M", audio_source="Mic HP", audio_bitrate="128K",
                           camera_id="Otomatis", camera_ar="Otomatis", camera_zoom="1.0",
@@ -2084,29 +2165,15 @@ class App:
             self.ui_q.put(("phone_status", "err",
                            f"HP sedang dipakai scrcpy lain (PID {running[serial]}) - "
                            "instance aplikasi tetap terpisah"))
+        self._phone_stopping = False
+        self._phone_generation = getattr(self, "_phone_generation", 0) + 1
         common = dict(quality=quality, fps=fps, video_bitrate=video_bitrate,
                       camera_id=camera_id, camera_ar=camera_ar,
                       camera_zoom=camera_zoom, camera_torch=camera_torch,
                       camera_high_speed=camera_high_speed)
 
         def _launch(args, label):
-            self.ui_q.put(("log", "info",
-                           f"[hp] memulai scrcpy {label}: " + " ".join(args[1:])))
-            try:
-                proc = subprocess.Popen(
-                    args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL)
-            except Exception as exc:
-                self.ui_q.put(("log", "error",
-                               f"[hp] Gagal memulai scrcpy {label}: {exc}"))
-                return None
-            if sys.platform == "win32":
-                title = next((a.split("=", 1)[1] for a in args
-                              if a.startswith("--window-title=")),
-                             "RTMPGEN Kamera HP")
-                threading.Thread(target=self._apply_icon_to_scrcpy_window,
-                                 args=(proc, 15, title), daemon=True).start()
-            return proc
+            return self._launch_phone_proc(args, label)
 
         if split_av and video == "Kamera" and audio_source != "Tanpa suara":
             vargs = build_scrcpy_args(
@@ -2164,6 +2231,7 @@ class App:
 
     def _stop_own_phone_procs(self):
         """Hentikan proses scrcpy milik aplikasi saja (berdasarkan PID sendiri)."""
+        self._phone_stopping = True
         count = 0
         for attr in ("_phone_proc", "_phone_audio_proc"):
             proc = getattr(self, attr, None)
@@ -2181,6 +2249,12 @@ class App:
                                        capture_output=True, timeout=15, **_hidden_kwargs())
             except Exception:
                 pass
+        for fh in list(getattr(self, "_phone_log_handles", [])):
+            try:
+                fh.close()
+            except Exception:
+                pass
+        self._phone_log_handles = []
         return count
 
     def stop_phone_media(self):
@@ -3636,7 +3710,10 @@ class PhoneMediaWindow(tk.Toplevel):
                       "kontrol manual AWB); tombol Daftar menampilkan kamera & ukuran valid "
                       "dari HP ke LOG utama. Aplikasi tetap berjalan normal walau belum ada "
                       "scrcpy/ADB di PC — klik Unduh Tools untuk memasangnya ke folder aplikasi. "
-                      "Stop hanya mematikan instance aplikasi; scrcpy manual lain tidak disentuh.",
+                      "Stop hanya mematikan instance aplikasi; scrcpy manual lain tidak disentuh. "
+                      "Bila kamera tidak muncul, error scrcpy tampil di LOG utama dan "
+                      "tersimpan di rtmp-pc\\scrcpy-app-*.log; coba Kualitas Otomatis "
+                      "dan Mode cepat kamera Mati.",
                  bg=CARD, fg=MUTED, font=("Segoe UI", 8), anchor="w", justify="left",
                  wraplength=580).pack(fill="x", padx=12, pady=(0, 8))
 
