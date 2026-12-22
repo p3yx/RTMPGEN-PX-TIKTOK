@@ -4260,6 +4260,7 @@ class PhonePreviewWindow(tk.Toplevel):
         self._embed_poll_active = False
         self._embed_candidate_hwnd = 0
         self._embed_first_seen_at = 0
+        self._video_size = None
 
         cur = dict(getattr(app, "_phone_current", {}) or {})
         self._facing = cur.get("facing", "Belakang")
@@ -4441,8 +4442,11 @@ class PhonePreviewWindow(tk.Toplevel):
                     except Exception:
                         pass
                     self._embedded_hwnd = hwnd
+                    self._video_size = self._detect_video_size()
                     self._hide_waiting()
                     self.status_var.set("Kamera HP tampil di jendela aplikasi.")
+                    self._resize_embedded(self.video_frame.winfo_width(),
+                                          self.video_frame.winfo_height())
                     self.after(500, self._poll_embed)
                     return
         try:
@@ -4461,13 +4465,39 @@ class PhonePreviewWindow(tk.Toplevel):
         except Exception:
             pass
 
+    def _detect_video_size(self):
+        """Ukuran video scrcpy dari baris log 'Texture: WxH' (None bila belum ada)."""
+        found = None
+        for name in ("scrcpy-app.log", "scrcpy-app-video.log"):
+            try:
+                with open(os.path.join(rtmp_pc_dir(), name), encoding="utf-8",
+                          errors="replace") as fh:
+                    for line in fh:
+                        match = re.search(r"Texture:\s*(\d+)x(\d+)", line)
+                        if match:
+                            found = (int(match.group(1)), int(match.group(2)))
+            except Exception:
+                continue
+        return found
+
     def _resize_embedded(self, width, height):
+        """Isi area video dengan rasio asli gambar, di tengah.
+
+        Bingkai scrcpy mewarnai sisa ruang abu-abu; dengan menyamakan rasio
+        child window ke ukuran video, sisa ruang menjadi latar hitam aplikasi.
+        """
         if not self._embedded_hwnd:
             return
         try:
             import ctypes
-            ctypes.windll.user32.MoveWindow(self._embedded_hwnd, 0, 0,
-                                            int(width), int(height), True)
+            x = y = 0
+            w, h = int(width), int(height)
+            if self._video_size and w > 0 and h > 0:
+                vw, vh = self._video_size
+                scale = min(w / vw, h / vh)
+                w, h = max(1, int(vw * scale)), max(1, int(vh * scale))
+                x, y = (int(width) - w) // 2, (int(height) - h) // 2
+            ctypes.windll.user32.MoveWindow(self._embedded_hwnd, x, y, w, h, True)
         except Exception:
             pass
 
@@ -4484,6 +4514,7 @@ class PhonePreviewWindow(tk.Toplevel):
     def _restart_done(self, ok):
         if ok:
             self._embedded_hwnd = 0
+            self._video_size = None
             self._embed_started_at = time.time()
             self._show_waiting()
             self.status_var.set("Memulai ulang kamera ...")
