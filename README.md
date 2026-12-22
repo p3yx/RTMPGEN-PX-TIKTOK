@@ -46,6 +46,9 @@ tidak perlu STB.
   kompresor; atur volume akhir di mixer OBS dan pakai headset.
   Dropdown **Sensitivitas mic** menyesuaikan ambang gate + gain: `Normal`,
   `Sensitif (jauh)` (bicara dari jarak jauh tetap terbaca), `Bersih maksimal (dekat)`.
+  **Gain mic** (0/+6/+12/+18 dB) untuk suara bicara yang pelan dan **EQ anti-rumble**
+  (potong gemuruh angin + hiss). Buffer audio "Otomatis" kini 100 ms agar suara tidak
+  pecah/statis seperti radio tanpa sinyal.
   Satu proses scrcpy saja untuk video+audio — pisahkan di OBS lewat Window Capture
   (gambar) + Application Audio Capture (mic); dua proses pada HP yang sama bentrok
   di server scrcpy dan membuat jendela dobel.
