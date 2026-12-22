@@ -27,6 +27,9 @@ tidak perlu STB.
   Mulai/Stop/Unduh/Tutup selalu terlihat di bawah.
   AWB/fokus/exposure tetap otomatis dari Android karena scrcpy tidak membuka kontrol
   manualnya; tombol Daftar menampilkan kamera & ukuran valid dari HP ke LOG.
+  HP dijaga tetap bangun selama kamera jalan (`--stay-awake`, layar HP mati tidak
+  menghentikan kamera) dan video diberi buffer 50 ms agar tidak patah-patah; bila
+  tetap patah-patah, pakai USB atau turunkan Kualitas/bitrate video.
   Tanpa scrcpy/ADB terpasang pun aplikasi tetap berjalan normal (TTS/RTMP/AI) —
   panel Kamera HP tinggal klik Unduh Tools untuk memasang salinan aplikasi sendiri.
   Jendela instance aplikasi berjudul `RTMPGEN Kamera HP` untuk dipilih di OBS

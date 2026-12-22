@@ -349,6 +349,9 @@ def build_scrcpy_args(scrcpy, serial, video, facing, quality="720p", fps="30",
     args = [scrcpy]
     if serial:
         args.append(f"--serial={serial}")
+    # HP tetap bangun selama scrcpy jalan: layar HP mati/sleep tidak menghentikan kamera.
+    if "--stay-awake" in help_text:
+        args.append("--stay-awake")
     if "--window-title" in help_text:
         args.append(f"--window-title={title}")
     if video == "Kamera":
@@ -380,6 +383,9 @@ def build_scrcpy_args(scrcpy, serial, video, facing, quality="720p", fps="30",
                 args.append(f"--video-bit-rate={video_bitrate}")
             elif "-b" in help_text:
                 args += ["-b", video_bitrate]
+        # Buffer kecil meredam jitter WiFi/USB supaya gambar tidak patah-patah.
+        if "--video-buffer" in help_text:
+            args.append("--video-buffer=50")
     elif "--no-video" in help_text:
         args.append("--no-video")
     if audio_source == "Tanpa suara":
@@ -4182,7 +4188,8 @@ class PhoneMediaWindow(tk.Toplevel):
                       "Stop hanya mematikan instance aplikasi; scrcpy manual lain tidak disentuh. "
                       "Bila kamera tidak muncul, error scrcpy tampil di LOG utama dan "
                       "tersimpan di rtmp-pc\\scrcpy-app-*.log; coba Kualitas Otomatis "
-                      "dan Mode cepat kamera Mati.",
+                      "dan Mode cepat kamera Mati. Patah-patah biasanya dari WiFi-ADB: "
+                      "pakai USB bila bisa, atau turunkan Kualitas/bitrate video.",
                  bg=CARD, fg=MUTED, font=("Segoe UI", 8), anchor="w", justify="left",
                  wraplength=580).pack(fill="x", padx=12, pady=(0, 8))
 
