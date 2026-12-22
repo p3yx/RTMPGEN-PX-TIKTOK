@@ -33,7 +33,9 @@ tidak perlu STB.
   Window Capture. Stop hanya mematikan proses milik aplikasi — scrcpy lain yang sedang
   jalan tidak disentuh. Output scrcpy direkam ke `rtmp-pc\scrcpy-app-*.log` dan
   kegagalan awal dilaporkan ke LOG; khusus "Camera configuration error", video
-  otomatis dicoba ulang tanpa mode kecepatan tinggi.
+  otomatis dicoba ulang tanpa mode kecepatan tinggi. Video tampil di jendela
+  preview khusus aplikasi (bukan jendela scrcpy lepas) dengan toolbar sendiri:
+  Ganti Kamera, Cermin, Mute Mic, Zoom ±, Senter, Snapshot, Layar Penuh, Stop.
 - **Login TikTok** — tombol login membuka browser Edge/Chrome ke halaman login TikTok
   dengan profil khusus. Setelah login berhasil (termasuk 2FA bila diminta), cookies
   ditangkap otomatis lewat CDP dan disimpan ke `rtmp-pc\cookies.txt`. Tidak perlu

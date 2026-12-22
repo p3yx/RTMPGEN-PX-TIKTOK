@@ -312,7 +312,7 @@ PHONE_SETTING_DEFAULTS = {"video": "Kamera", "facing": "Belakang", "camera_id": 
                           "camera_high_speed": "Mati", "camera_ar": "Otomatis",
                           "audio_source": "Mic HP", "audio_codec": "Otomatis",
                           "audio_bitrate": "128K", "audio_buffer": "Otomatis",
-                          "audio_playback": "Ya", "split_av": "Ya",
+                          "audio_playback": "Ya", "split_av": "Ya", "phone_preview": "Ya",
                           "wireless_ip": "", "wireless_port": ""}
 
 
@@ -321,7 +321,8 @@ def build_scrcpy_args(scrcpy, serial, video, facing, quality="720p", fps="30",
                       camera_id="Otomatis", camera_ar="Otomatis", camera_zoom="1.0",
                       camera_torch="Mati", camera_high_speed="Mati",
                       audio_codec="Otomatis", audio_buffer="Otomatis",
-                      audio_playback="Ya", title="RTMPGEN Kamera HP", help_text=None):
+                      audio_playback="Ya", flip=False, title="RTMPGEN Kamera HP",
+                      help_text=None):
     """Argumen instance scrcpy MILIK aplikasi (judul jendela khusus).
 
     Judul 'RTMPGEN Kamera HP' membuat instance aplikasi tampil sebagai sumber
@@ -369,6 +370,8 @@ def build_scrcpy_args(scrcpy, serial, video, facing, quality="720p", fps="30",
             args.append("--camera-torch")
         if camera_high_speed == "Nyala" and "--camera-high-speed" in help_text:
             args.append("--camera-high-speed")
+        if flip and "--capture-orientation" in help_text:
+            args.append("--capture-orientation=flip0")
         if video_bitrate:
             if "--video-bit-rate" in help_text:
                 args.append(f"--video-bit-rate={video_bitrate}")
@@ -488,6 +491,37 @@ def _set_window_title_icon(hwnd, icon_path):
             user32.SetClassLongPtrW(hwnd, gclp, ctypes.c_void_p(hicon))
             ok = True
         return ok
+    except Exception:
+        return False
+
+
+def _embed_child_window(hwnd, parent_hwnd, width, height):
+    """Benamkan jendela scrcpy sebagai child window di frame preview aplikasi (Windows).
+
+    Mengubah gaya jendela popup scrcpy menjadi WS_CHILD lalu memasangnya ke
+    HWND frame preview, supaya yang terlihat pengguna adalah jendela aplikasi
+    sendiri (dengan toolbar) — bukan jendela scrcpy lepas. Best-effort.
+    """
+    if not hwnd or not parent_hwnd or sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.GetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.GetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+        user32.SetWindowLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                             ctypes.c_void_p]
+        style = int(user32.GetWindowLongPtrW(hwnd, -16) or 0)  # GWL_STYLE
+        # Lepas WS_POPUP|WS_CAPTION|WS_BORDER|WS_THICKFRAME, pasang WS_CHILD|WS_VISIBLE.
+        new_style = (style & ~(0x80000000 | 0x00C00000 | 0x00080000 | 0x00040000)) \
+            | 0x40000000 | 0x10000000
+        user32.SetWindowLongPtrW(hwnd, -16, ctypes.c_void_p(new_style))
+        user32.SetParent(hwnd, parent_hwnd)
+        user32.SetWindowPos(hwnd, None, 0, 0, int(width), int(height), 0x20)
+        user32.GetParent.restype = ctypes.c_void_p
+        user32.GetParent.argtypes = [ctypes.c_void_p]
+        return user32.GetParent(hwnd) == parent_hwnd
     except Exception:
         return False
 
@@ -1343,6 +1377,9 @@ class App:
         self._phone_log_handles = []
         self._phone_stopping = False
         self._phone_generation = 0
+        self._phone_preview_win = None
+        self._phone_current = {}
+        self._phone_mic_muted = False
         self._login_proc = None
         self._login_port = None
         self._tiktok_log = QueueLogHandler(self.ui_q)
@@ -2075,6 +2112,8 @@ class App:
                          "RTMPGEN Kamera HP")
             threading.Thread(target=self._apply_icon_to_scrcpy_window,
                              args=(proc, 15, title), daemon=True).start()
+            # Embed jendela scrcpy dilakukan polling dari thread Tk utama
+            # oleh PhonePreviewWindow (akses Tk dari thread lain tidak aman).
         threading.Thread(target=self._phone_exit_watcher,
                          args=(proc, label, args, log_path, time.time(), retried,
                                getattr(self, "_phone_generation", 0)),
@@ -2191,6 +2230,15 @@ class App:
                 self.ui_q.put(("phone_status", "err",
                                "Gagal memulai scrcpy terpisah (lihat LOG) - coba lagi"))
                 return False
+            self._phone_current = dict(
+                serial=serial, video=video, facing=facing, quality=quality, fps=fps,
+                video_bitrate=video_bitrate, audio_source=audio_source,
+                audio_bitrate=audio_bitrate, camera_id=camera_id, camera_ar=camera_ar,
+                camera_zoom=camera_zoom, camera_torch=camera_torch,
+                camera_high_speed=camera_high_speed, audio_codec=audio_codec,
+                audio_buffer=audio_buffer, audio_playback=audio_playback,
+                split_av=True, flip=False)
+            self._phone_mic_muted = False
             self.ui_q.put(("phone_status", "ok",
                            "Video+Mic terpisah jalan - OBS: Window Capture "
                            "'RTMPGEN Kamera HP Video' + Application Audio "
@@ -2210,6 +2258,15 @@ class App:
             self.ui_q.put(("phone_status", "err",
                            "Gagal memulai scrcpy (lihat LOG) - coba lagi"))
             return False
+        self._phone_current = dict(
+            serial=serial, video=video, facing=facing, quality=quality, fps=fps,
+            video_bitrate=video_bitrate, audio_source=audio_source,
+            audio_bitrate=audio_bitrate, camera_id=camera_id, camera_ar=camera_ar,
+            camera_zoom=camera_zoom, camera_torch=camera_torch,
+            camera_high_speed=camera_high_speed, audio_codec=audio_codec,
+            audio_buffer=audio_buffer, audio_playback=audio_playback,
+            split_av=False, flip=False)
+        self._phone_mic_muted = False
         self.ui_q.put(("phone_status", "ok",
                        "Scrcpy aplikasi jalan - di OBS pilih jendela "
                        "'RTMPGEN Kamera HP' pada Window Capture"))
@@ -2239,16 +2296,7 @@ class App:
             if proc is None:
                 continue
             count += 1
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=5)
-                    except Exception:
-                        subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                                       capture_output=True, timeout=15, **_hidden_kwargs())
-            except Exception:
-                pass
+            self._terminate_own_proc(proc)
         for fh in list(getattr(self, "_phone_log_handles", [])):
             try:
                 fh.close()
@@ -2297,6 +2345,147 @@ class App:
                 _set_window_title_icon(hwnd, icon)
                 return
             time.sleep(0.1)
+
+    @staticmethod
+    def _terminate_own_proc(proc):
+        """Hentikan satu proses milik aplikasi (PID sendiri saja)."""
+        try:
+            if proc is not None and proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                   capture_output=True, timeout=15, **_hidden_kwargs())
+        except Exception:
+            pass
+
+    def open_phone_preview(self):
+        """Buka jendela preview khusus aplikasi (video HP + toolbar sendiri)."""
+        win = getattr(self, "_phone_preview_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    win.focus_set()
+                    win.begin_embed_poll()
+                    return
+            except Exception:
+                pass
+        # Embed dilakukan polling dari thread Tk utama oleh PhonePreviewWindow.
+        self._phone_preview_win = PhonePreviewWindow(self)
+
+    def restart_phone_video(self, facing=None, zoom=None, torch=None, flip=None,
+                            audio_source_override=None):
+        """Mulai ulang proses video aplikasi dengan setting tertentu (tombol preview)."""
+        cur = self._phone_current
+        if not cur:
+            self.ui_q.put(("log", "error",
+                           "[hp] Kamera belum jalan - klik Mulai di panel dulu."))
+            return False
+        if facing:
+            cur["facing"] = facing
+        if zoom is not None:
+            cur["camera_zoom"] = str(zoom)
+        if torch:
+            cur["camera_torch"] = torch
+        if flip is not None:
+            cur["flip"] = bool(flip)
+        self._phone_generation = getattr(self, "_phone_generation", 0) + 1
+        old = self._phone_proc
+        self._phone_proc = None
+        self._terminate_own_proc(old)
+        scr = find_scrcpy_exe()
+        if not scr:
+            self.ui_q.put(("phone_status", "err",
+                           "Scrcpy tidak ditemukan - klik Unduh Tools di panel"))
+            return False
+        split = bool(cur.get("split_av"))
+        audio_src = audio_source_override if audio_source_override is not None \
+            else cur.get("audio_source", "Mic HP")
+        args = build_scrcpy_args(
+            scr, cur.get("serial", ""), "Kamera", cur.get("facing", "Belakang"),
+            quality=cur.get("quality", "720p"), fps=cur.get("fps", "30"),
+            video_bitrate=cur.get("video_bitrate", "8M"),
+            audio_source=("Tanpa suara" if split else audio_src),
+            audio_bitrate=cur.get("audio_bitrate", "128K"),
+            camera_id=cur.get("camera_id", "Otomatis"),
+            camera_ar=cur.get("camera_ar", "Otomatis"),
+            camera_zoom=cur.get("camera_zoom", "1.0"),
+            camera_torch=cur.get("camera_torch", "Mati"),
+            camera_high_speed=cur.get("camera_high_speed", "Mati"),
+            audio_codec=cur.get("audio_codec", "Otomatis"),
+            audio_buffer=cur.get("audio_buffer", "Otomatis"),
+            audio_playback=cur.get("audio_playback", "Ya"),
+            flip=bool(cur.get("flip", False)),
+            title=("RTMPGEN Kamera HP Video" if split else "RTMPGEN Kamera HP"))
+        proc = self._launch_phone_proc(args, "video" if split else "aplikasi")
+        if proc is None:
+            self.ui_q.put(("phone_status", "err",
+                           "Gagal memulai ulang kamera (lihat LOG)"))
+            return False
+        self._phone_proc = proc
+        try:
+            merged = load_phone_settings()
+            for key in PHONE_SETTING_DEFAULTS:
+                if key in cur:
+                    merged[key] = cur[key]
+            save_phone_settings(merged)
+        except Exception:
+            pass
+        self.ui_q.put(("log", "say", "[hp] Kamera aplikasi dimulai ulang dengan setting baru."))
+        return True
+
+    def toggle_phone_mic_mute(self):
+        """Mute/unmute mic: mode pisah mematikan/menyalakan proses mic saja;
+        mode tunggal memulai ulang proses dengan audio mati/nyala."""
+        cur = self._phone_current
+        if not cur:
+            self.ui_q.put(("log", "error", "[hp] Kamera belum jalan - klik Mulai di panel dulu."))
+            return self._phone_mic_muted
+        if bool(cur.get("split_av")):
+            if not self._phone_mic_muted:
+                self._phone_generation = getattr(self, "_phone_generation", 0) + 1
+                self._terminate_own_proc(self._phone_audio_proc)
+                self._phone_audio_proc = None
+                self._phone_mic_muted = True
+                self.ui_q.put(("log", "info", "[hp] Mic dimatikan (proses mic aplikasi berhenti)."))
+            else:
+                scr = find_scrcpy_exe()
+                if not scr:
+                    self.ui_q.put(("phone_status", "err",
+                                   "Scrcpy tidak ditemukan - klik Unduh Tools di panel"))
+                    return self._phone_mic_muted
+                args = build_scrcpy_args(
+                    scr, cur.get("serial", ""), "Tanpa video", cur.get("facing", "Belakang"),
+                    quality=cur.get("quality", "720p"), fps=cur.get("fps", "30"),
+                    video_bitrate=cur.get("video_bitrate", "8M"),
+                    audio_source=cur.get("audio_source", "Mic HP"),
+                    audio_bitrate=cur.get("audio_bitrate", "128K"),
+                    camera_id=cur.get("camera_id", "Otomatis"),
+                    camera_ar=cur.get("camera_ar", "Otomatis"),
+                    camera_zoom=cur.get("camera_zoom", "1.0"),
+                    camera_torch=cur.get("camera_torch", "Mati"),
+                    camera_high_speed=cur.get("camera_high_speed", "Mati"),
+                    audio_codec=cur.get("audio_codec", "Otomatis"),
+                    audio_buffer=cur.get("audio_buffer", "Otomatis"),
+                    audio_playback=cur.get("audio_playback", "Ya"),
+                    title="RTMPGEN Kamera HP Mic")
+                proc = self._launch_phone_proc(args, "mic")
+                if proc is None:
+                    self.ui_q.put(("phone_status", "err",
+                                   "Gagal menyalakan mic (lihat LOG)"))
+                    return self._phone_mic_muted
+                self._phone_audio_proc = proc
+                self._phone_mic_muted = False
+                self.ui_q.put(("log", "say", "[hp] Mic dinyalakan lagi."))
+            return self._phone_mic_muted
+        target = "Tanpa suara" if not self._phone_mic_muted \
+            else cur.get("audio_source", "Mic HP")
+        if self.restart_phone_video(audio_source_override=target):
+            self._phone_mic_muted = not self._phone_mic_muted
+        return self._phone_mic_muted
 
     def _save_ai_server(self):
         """Simpan Server AI (URL 9router + key + model Agent) ke ai_server.json."""
@@ -3590,6 +3779,7 @@ class PhoneMediaWindow(tk.Toplevel):
         self.audio_buffer_var = tk.StringVar(value=saved["audio_buffer"])
         self.audio_playback_var = tk.StringVar(value=saved["audio_playback"])
         self.split_var = tk.BooleanVar(value=(saved.get("split_av", "Ya") == "Ya"))
+        self.preview_var = tk.BooleanVar(value=(saved.get("phone_preview", "Ya") == "Ya"))
         self.wireless_ip_var = tk.StringVar(value=saved.get("wireless_ip", ""))
         self.wireless_port_var = tk.StringVar(value=saved.get("wireless_port", ""))
         self.device_var = tk.StringVar(value="")
@@ -3672,23 +3862,26 @@ class PhoneMediaWindow(tk.Toplevel):
         lbl(15, "Pisah video/audio")
         ttk.Checkbutton(body, text="2 proses scrcpy terpisah (video + mic)",
                         variable=self.split_var).grid(row=15, column=1, sticky="w", pady=2)
-        lbl(16, "Perangkat")
+        lbl(16, "Jendela preview")
+        ttk.Checkbutton(body, text="Tampilkan jendela aplikasi khusus (bukan jendela scrcpy)",
+                        variable=self.preview_var).grid(row=16, column=1, sticky="w", pady=2)
+        lbl(17, "Perangkat")
         self.device_box = ttk.Combobox(body, state="readonly", textvariable=self.device_var,
                                        values=[])
-        self.device_box.grid(row=16, column=1, sticky="ew", pady=2)
+        self.device_box.grid(row=17, column=1, sticky="ew", pady=2)
         ttk.Button(body, text="Refresh", style="Small.TButton",
                    command=lambda: self._refresh_devices(auto_connect=True)).grid(
-                       row=16, column=2, padx=(6, 0), pady=2)
-        lbl(17, "IP:Port HP")
+                       row=17, column=2, padx=(6, 0), pady=2)
+        lbl(18, "IP:Port HP")
         wireless_row = tk.Frame(body, bg=CARD)
-        wireless_row.grid(row=17, column=1, sticky="ew", pady=2)
+        wireless_row.grid(row=18, column=1, sticky="ew", pady=2)
         ttk.Entry(wireless_row, textvariable=self.wireless_ip_var).pack(
             side="left", fill="x", expand=True)
         tk.Label(wireless_row, text=":", bg=CARD, fg=MUTED).pack(side="left", padx=(4, 0))
         ttk.Entry(wireless_row, textvariable=self.wireless_port_var, width=9).pack(
             side="left", padx=(4, 0))
         wireless_btns = tk.Frame(body, bg=CARD)
-        wireless_btns.grid(row=17, column=2, sticky="w", padx=(6, 0), pady=2)
+        wireless_btns.grid(row=18, column=2, sticky="w", padx=(6, 0), pady=2)
         ttk.Button(wireless_btns, text="Hubungkan", style="Small.TButton",
                    command=self._connect_wireless).pack(side="left")
         ttk.Button(wireless_btns, text="Cari Otomatis", style="Small.TButton",
@@ -3901,6 +4094,7 @@ class PhoneMediaWindow(tk.Toplevel):
                 "audio_buffer": self.audio_buffer_var.get(),
                 "audio_playback": self.audio_playback_var.get(),
                 "split_av": "Ya" if self.split_var.get() else "Tidak",
+                "phone_preview": "Ya" if self.preview_var.get() else "Tidak",
                 "wireless_ip": self.wireless_ip_var.get().strip(),
                 "wireless_port": self.wireless_port_var.get().strip()}
 
@@ -3915,7 +4109,7 @@ class PhoneMediaWindow(tk.Toplevel):
         except Exception:
             pass
         video = "Tanpa video" if settings["video"].startswith("Tanpa") else "Kamera"
-        self.app.start_phone_media(
+        started = self.app.start_phone_media(
             serial, video, settings["facing"], quality=settings["quality"],
             fps=settings["fps"], video_bitrate=settings["video_bitrate"],
             audio_source=settings["audio_source"], audio_bitrate=settings["audio_bitrate"],
@@ -3925,6 +4119,8 @@ class PhoneMediaWindow(tk.Toplevel):
             audio_codec=settings["audio_codec"], audio_buffer=settings["audio_buffer"],
             audio_playback=settings["audio_playback"],
             split_av=settings["split_av"] == "Ya")
+        if started and settings.get("phone_preview") == "Ya":
+            self.app.open_phone_preview()
         self._sync_buttons()
 
     def _list_cameras(self):
@@ -3993,6 +4189,281 @@ class PhoneMediaWindow(tk.Toplevel):
     def _close(self):
         try:
             self.app._phone_media_win = None
+        except Exception:
+            pass
+        self.destroy()
+
+
+class PhonePreviewWindow(tk.Toplevel):
+    """Jendela preview khusus aplikasi: video HP + toolbar kontrol sendiri.
+
+    Jendela scrcpy instance aplikasi dibenamkan (embed) ke frame video di
+    jendela ini, sehingga yang tampil ke pengguna adalah jendela RTMPGEN —
+    bukan jendela scrcpy lepas. Tombol: ganti kamera, cermin, mute mic,
+    zoom, senter, snapshot, layar penuh, stop. Menutup jendela ini
+    menghentikan kamera/mic aplikasi.
+    """
+
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.title("RTMPGEN Kamera HP")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = min(860, sw - 40), min(600, sh - 90)
+        self.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(12, (sh - h) // 2)}")
+        self.minsize(480, 400)
+        self.configure(bg=BG)
+        set_dark_titlebar(self)
+        apply_app_icon(self)
+        self._embedded_hwnd = 0
+        self._embed_started_at = time.time()
+        self._embed_poll_active = False
+
+        cur = dict(getattr(app, "_phone_current", {}) or {})
+        self._facing = cur.get("facing", "Belakang")
+        self._zoom = str(cur.get("camera_zoom", "1.0"))
+        self._torch = cur.get("camera_torch", "Mati")
+        self._flip = bool(cur.get("flip", False))
+        self.status_var = tk.StringVar(value="")
+        self.zoom_var = tk.StringVar(value=f"Zoom {self._zoom}x")
+
+        bar1 = tk.Frame(self, bg=BG)
+        bar1.pack(fill="x", padx=8, pady=(8, 0))
+        self.btn_flipcam = ttk.Button(bar1, text="Ganti Kamera", style="Small.TButton",
+                                      command=self._flip_camera)
+        self.btn_flipcam.pack(side="left")
+        self.btn_mirror = ttk.Button(bar1, text="Cermin", style="Small.TButton",
+                                     command=self._toggle_mirror)
+        self.btn_mirror.pack(side="left", padx=(6, 0))
+        self.btn_mute = ttk.Button(bar1, text="Mute Mic", style="Small.TButton",
+                                   command=self._toggle_mute)
+        self.btn_mute.pack(side="left", padx=(6, 0))
+        self.btn_torch = ttk.Button(bar1, text="Senter", style="Small.TButton",
+                                    command=self._toggle_torch)
+        self.btn_torch.pack(side="left", padx=(6, 0))
+        ttk.Button(bar1, text="Snapshot", style="Small.TButton",
+                   command=self._snapshot).pack(side="left", padx=(6, 0))
+
+        bar2 = tk.Frame(self, bg=BG)
+        bar2.pack(fill="x", padx=8, pady=(4, 0))
+        ttk.Button(bar2, text="Zoom −", style="Small.TButton",
+                   command=lambda: self._step_zoom(-1)).pack(side="left")
+        tk.Label(bar2, textvariable=self.zoom_var, bg=BG, fg=MUTED,
+                 font=("Segoe UI", 9)).pack(side="left", padx=(6, 6))
+        ttk.Button(bar2, text="Zoom +", style="Small.TButton",
+                   command=lambda: self._step_zoom(1)).pack(side="left")
+        ttk.Button(bar2, text="Layar Penuh", style="Small.TButton",
+                   command=self._toggle_fullscreen).pack(side="left", padx=(12, 0))
+        ttk.Button(bar2, text="Stop", style="Accent.TButton",
+                   command=self._close).pack(side="right")
+
+        tk.Label(self, textvariable=self.status_var, bg=BG, fg=MUTED,
+                 font=("Segoe UI", 8), anchor="w").pack(fill="x", padx=8, pady=(4, 0))
+
+        self.video_frame = tk.Frame(self, bg="black", highlightthickness=1,
+                                    highlightbackground=BORDER)
+        self.video_frame.pack(fill="both", expand=True, padx=8, pady=(4, 8))
+        self._waiting = tk.Label(
+            self.video_frame,
+            text="Menunggu gambar kamera HP...\n"
+                 "Klik Mulai di panel Kamera HP bila belum jalan.",
+            bg="black", fg=MUTED, font=("Segoe UI", 11), justify="center")
+        self._waiting.place(relx=0.5, rely=0.5, anchor="center")
+        self.video_frame.bind("<Configure>",
+                              lambda e: self._resize_embedded(e.width, e.height))
+        self.bind("<Escape>", lambda _e: self.attributes("-fullscreen", False))
+        self.protocol("WM_DELETE_WINDOW", self._close)
+
+        scr = find_scrcpy_exe()
+        if not scr or "--capture-orientation" not in scrcpy_help_text(scr):
+            self.btn_mirror.config(state="disabled")
+        self._sync_toolbar()
+        self.begin_embed_poll()
+
+    # ---------- embed & toolbar ----------
+    def begin_embed_poll(self):
+        """Mulai polling embed dari thread utama (idempotent)."""
+        self._embed_started_at = time.time()
+        if getattr(self, "_embed_poll_active", False):
+            return
+        self._embed_poll_active = True
+        try:
+            self.after(150, self._poll_embed)
+        except Exception:
+            self._embed_poll_active = False
+
+    def _poll_embed(self):
+        """Polling main-thread: benamkan jendela scrcpy ke frame preview dan
+        jaga agar tetap menempel (SDL kadang memasang ulang dirinya jadi
+        top-level sesaat setelah dibuat — parent diverifikasi tiap poll)."""
+        try:
+            if not self.winfo_exists():
+                self._embed_poll_active = False
+                return
+        except Exception:
+            self._embed_poll_active = False
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.FindWindowW.restype = ctypes.c_void_p
+            user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+            user32.GetParent.restype = ctypes.c_void_p
+            user32.GetParent.argtypes = [ctypes.c_void_p]
+        except Exception:
+            self._embed_poll_active = False
+            return
+        frame_hwnd = int(self.video_frame.winfo_id())
+        if self._embedded_hwnd:
+            try:
+                parent = user32.GetParent(self._embedded_hwnd)
+            except Exception:
+                parent = None
+            if parent == frame_hwnd:
+                self.after(500, self._poll_embed)
+                return
+            self._embedded_hwnd = 0
+            self._show_waiting()
+        if time.time() - self._embed_started_at > 25:
+            self._embed_poll_active = False
+            return
+        title = ("RTMPGEN Kamera HP Video"
+                 if self.app._phone_current.get("split_av")
+                 else "RTMPGEN Kamera HP")
+        hwnd = None
+        try:
+            hwnd = user32.FindWindowW(None, title)
+        except Exception:
+            hwnd = None
+        if hwnd:
+            frame = self.video_frame
+            if _embed_child_window(hwnd, frame_hwnd,
+                                   max(frame.winfo_width(), 16),
+                                   max(frame.winfo_height(), 16)):
+                self._embedded_hwnd = hwnd
+                self._hide_waiting()
+                self.status_var.set("Kamera HP tampil di jendela aplikasi.")
+                self.after(500, self._poll_embed)
+                return
+        try:
+            self.after(150, self._poll_embed)
+        except Exception:
+            self._embed_poll_active = False
+    def _hide_waiting(self):
+        try:
+            self._waiting.place_forget()
+        except Exception:
+            pass
+
+    def _show_waiting(self):
+        try:
+            self._waiting.place(relx=0.5, rely=0.5, anchor="center")
+        except Exception:
+            pass
+
+    def _resize_embedded(self, width, height):
+        if not self._embedded_hwnd:
+            return
+        try:
+            import ctypes
+            ctypes.windll.user32.MoveWindow(self._embedded_hwnd, 0, 0,
+                                            int(width), int(height), True)
+        except Exception:
+            pass
+
+    def _sync_toolbar(self):
+        try:
+            self.zoom_var.set(f"Zoom {self._zoom}x")
+            self.btn_mirror.config(text=f"Cermin {'ON' if self._flip else 'OFF'}")
+            self.btn_torch.config(text=f"Senter {'ON' if self._torch == 'Nyala' else 'OFF'}")
+            muted = bool(getattr(self.app, "_phone_mic_muted", False))
+            self.btn_mute.config(text="Unmute Mic" if muted else "Mute Mic")
+        except Exception:
+            pass
+
+    def _restart_done(self, ok):
+        if ok:
+            self._embedded_hwnd = 0
+            self._embed_started_at = time.time()
+            self._show_waiting()
+            self.status_var.set("Memulai ulang kamera ...")
+            self.begin_embed_poll()
+        self._sync_toolbar()
+        return ok
+
+    def _flip_camera(self):
+        new = "Depan" if self._facing == "Belakang" else "Belakang"
+        if self.app.restart_phone_video(facing=new):
+            self._facing = new
+            self._restart_done(True)
+
+    def _toggle_mirror(self):
+        new = not self._flip
+        if self.app.restart_phone_video(flip=new):
+            self._flip = new
+            self._restart_done(True)
+
+    def _toggle_torch(self):
+        new = "Mati" if self._torch == "Nyala" else "Nyala"
+        if self.app.restart_phone_video(torch=new):
+            self._torch = new
+            self._restart_done(True)
+
+    def _step_zoom(self, delta):
+        steps = ["1.0", "1.5", "2.0", "3.0"]
+        try:
+            idx = steps.index(self._zoom)
+        except ValueError:
+            idx = 0
+        idx = max(0, min(len(steps) - 1, idx + delta))
+        if steps[idx] == self._zoom:
+            return
+        if self.app.restart_phone_video(zoom=steps[idx]):
+            self._zoom = steps[idx]
+            self._restart_done(True)
+
+    def _toggle_mute(self):
+        self.app.toggle_phone_mic_mute()
+        self._sync_toolbar()
+
+    def _snapshot(self):
+        try:
+            from PIL import ImageGrab
+        except Exception as exc:
+            self.status_var.set(f"Snapshot tidak tersedia (Pillow): {exc}")
+            return
+        frame = self.video_frame
+        if frame.winfo_width() <= 1 or frame.winfo_height() <= 1:
+            self.status_var.set("Jendela belum tampil - snapshot dilewati")
+            return
+        folder = os.path.join(rtmp_pc_dir(), "snapshots")
+        os.makedirs(folder, exist_ok=True)
+        path = os.path.join(folder, "phone-" + time.strftime("%Y%m%d-%H%M%S") + ".png")
+        try:
+            img = ImageGrab.grab(bbox=(frame.winfo_rootx(), frame.winfo_rooty(),
+                                       frame.winfo_rootx() + frame.winfo_width(),
+                                       frame.winfo_rooty() + frame.winfo_height()))
+            img.save(path)
+        except Exception as exc:
+            self.status_var.set(f"Snapshot gagal: {exc}")
+            return
+        self.status_var.set(f"Snapshot tersimpan: {path}")
+        self.app.ui_q.put(("log", "say", f"[hp] Snapshot tersimpan: {path}"))
+
+    def _toggle_fullscreen(self):
+        try:
+            cur = bool(self.attributes("-fullscreen"))
+            self.attributes("-fullscreen", not cur)
+        except Exception:
+            pass
+
+    def _close(self):
+        try:
+            self.app._phone_preview_win = None
+        except Exception:
+            pass
+        try:
+            self.app.stop_phone_media()
         except Exception:
             pass
         self.destroy()
