@@ -38,6 +38,8 @@ tidak perlu STB.
   Ganti Kamera, Cermin, Mute Mic, Zoom ±, Senter, Snapshot, Layar Penuh, Stop.
   Proses scrcpy diluncurkan tersembunyi (tanpa console) dan hanya muncul setelah
   dibenamkan ke jendela aplikasi; menutup jendela kamera ikut menghentikan kamera/mic.
+  Agar capture OBS bersih (tanpa tombol), tekan **Sembunyikan Toolbar** / F9 /
+  klik dua kali video — tersimpan otomatis; F9 menampilkan toolbar lagi.
   Satu proses scrcpy saja untuk video+audio — pisahkan di OBS lewat Window Capture
   (gambar) + Application Audio Capture (mic); dua proses pada HP yang sama bentrok
   di server scrcpy dan membuat jendela dobel.

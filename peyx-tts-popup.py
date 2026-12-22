@@ -313,6 +313,7 @@ PHONE_SETTING_DEFAULTS = {"video": "Kamera", "facing": "Belakang", "camera_id": 
                           "audio_source": "Mic HP", "audio_codec": "Otomatis",
                           "audio_bitrate": "128K", "audio_buffer": "Otomatis",
                           "audio_playback": "Ya", "split_av": "Tidak", "phone_preview": "Ya",
+                          "preview_toolbar": "Ya",
                           "wireless_ip": "", "wireless_port": ""}
 
 
@@ -4295,11 +4296,18 @@ class PhonePreviewWindow(tk.Toplevel):
                    command=lambda: self._step_zoom(1)).pack(side="left")
         ttk.Button(bar2, text="Layar Penuh", style="Small.TButton",
                    command=self._toggle_fullscreen).pack(side="left", padx=(12, 0))
+        self.toolbar_btn = ttk.Button(bar2, text="Sembunyikan Toolbar",
+                                      style="Small.TButton",
+                                      command=self._toggle_toolbar)
+        self.toolbar_btn.pack(side="left", padx=(6, 0))
         ttk.Button(bar2, text="Stop", style="Accent.TButton",
                    command=self._close).pack(side="right")
 
-        tk.Label(self, textvariable=self.status_var, bg=BG, fg=MUTED,
-                 font=("Segoe UI", 8), anchor="w").pack(fill="x", padx=8, pady=(4, 0))
+        self._status_label = tk.Label(self, textvariable=self.status_var, bg=BG, fg=MUTED,
+                                      font=("Segoe UI", 8), anchor="w")
+        self._status_label.pack(fill="x", padx=8, pady=(4, 0))
+        self._toolbar_frames = (bar1, bar2, self._status_label)
+        self._toolbar_visible = True
 
         self.video_frame = tk.Frame(self, bg="black", highlightthickness=1,
                                     highlightbackground=BORDER)
@@ -4313,15 +4321,51 @@ class PhonePreviewWindow(tk.Toplevel):
         self.video_frame.bind("<Configure>",
                               lambda e: self._resize_embedded(e.width, e.height))
         self.bind("<Escape>", lambda _e: self.attributes("-fullscreen", False))
+        self.bind("<F9>", lambda _e: self._toggle_toolbar())
+        self.video_frame.bind("<Double-Button-1>", lambda _e: self._toggle_toolbar())
         self.protocol("WM_DELETE_WINDOW", self._close)
 
         scr = find_scrcpy_exe()
         if not scr or "--capture-orientation" not in scrcpy_help_text(scr):
             self.btn_mirror.config(state="disabled")
         self._sync_toolbar()
+        if load_phone_settings().get("preview_toolbar", "Ya") != "Ya":
+            self._set_toolbar_visible(False, save=False)
         self.begin_embed_poll()
 
     # ---------- embed & toolbar ----------
+    def _set_toolbar_visible(self, visible, save=True):
+        """Tampilkan/sembunyikan toolbar preview supaya capture OBS bersih.
+
+        Hanya area video yang tersisa di jendela; F9 atau klik dua kali video
+        menampilkan toolbar lagi.
+        """
+        self._toolbar_visible = bool(visible)
+        if visible:
+            self._toolbar_frames[0].pack(fill="x", padx=8, pady=(8, 0),
+                                        before=self.video_frame)
+            self._toolbar_frames[1].pack(fill="x", padx=8, pady=(4, 0),
+                                        before=self.video_frame)
+            self._toolbar_frames[2].pack(fill="x", padx=8, pady=(4, 0),
+                                        before=self.video_frame)
+        else:
+            for widget in self._toolbar_frames:
+                widget.pack_forget()
+        try:
+            self.toolbar_btn.config(
+                text="Sembunyikan Toolbar" if visible else "Tampilkan Toolbar (F9)")
+        except Exception:
+            pass
+        if save:
+            try:
+                merged = load_phone_settings()
+                merged["preview_toolbar"] = "Ya" if visible else "Tidak"
+                save_phone_settings(merged)
+            except Exception:
+                pass
+
+    def _toggle_toolbar(self):
+        self._set_toolbar_visible(not self._toolbar_visible)
     def begin_embed_poll(self):
         """Mulai polling embed dari thread utama (idempotent)."""
         self._embed_started_at = time.time()
