@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import queue
+import glob
 import re
 import shutil
 import subprocess
@@ -26,6 +27,7 @@ import tkinter as tk
 import types
 import urllib.parse
 import urllib.request
+import zipfile
 from tkinter import messagebox, scrolledtext, ttk
 
 from TikTokLive import TikTokLiveClient
@@ -112,6 +114,228 @@ def rtmp_cfg_path():
 def rtmp_file(name):
     """Path aman satu file di folder rtmp-pc (nama saja, tanpa subfolder)."""
     return os.path.join(rtmp_pc_dir(), os.path.basename(str(name)))
+
+
+PHONE_TOOLS_DIRNAME = "tools"  # subfolder rtmp-pc: instalasi ADB/scrcpy milik aplikasi sendiri
+
+
+def phone_tools_dir():
+    """Folder tools aplikasi sendiri (terpisah dari scrcpy manual pengguna)."""
+    return os.path.join(rtmp_pc_dir(), PHONE_TOOLS_DIRNAME)
+
+
+def _existing_file(candidates):
+    for path in candidates:
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def find_adb_exe():
+    """Cari adb.exe: utamakan salinan aplikasi sendiri, lalu instalasi pengguna."""
+    local = os.environ.get("LOCALAPPDATA", "")
+    home = os.path.expanduser("~")
+    candidates = [
+        os.path.join(phone_tools_dir(), "platform-tools", "adb.exe"),
+        shutil.which("adb"),
+        os.path.join(os.environ.get("ANDROID_HOME", ""), "platform-tools", "adb.exe")
+        if os.environ.get("ANDROID_HOME") else "",
+        os.path.join(local, r"Android\Sdk\platform-tools\adb.exe") if local else "",
+        r"C:\platform-tools\adb.exe",
+    ]
+    found = _existing_file(candidates)
+    if found:
+        return found
+    for hit in sorted(glob.glob(os.path.join(home, "Downloads", "scrcpy-win64-*", "adb.exe")),
+                      reverse=True):
+        return hit
+    return None
+
+
+def find_scrcpy_exe():
+    """Cari scrcpy.exe: utamakan instalasi aplikasi sendiri, lalu milik pengguna."""
+    home = os.path.expanduser("~")
+    candidates = [os.path.join(phone_tools_dir(), "scrcpy.exe")]
+    candidates += sorted(
+        glob.glob(os.path.join(phone_tools_dir(), "scrcpy-win64-*", "scrcpy.exe")),
+        reverse=True)
+    found = _existing_file(candidates)
+    if found:
+        return found
+    candidates = [shutil.which("scrcpy")]
+    candidates += sorted(
+        glob.glob(os.path.join(home, "Downloads", "scrcpy-win64-*", "scrcpy.exe")),
+        reverse=True)
+    candidates += [
+        os.path.join(home, "scoop", "apps", "scrcpy", "current", "scrcpy.exe"),
+        r"C:\Program Files\scrcpy\scrcpy.exe",
+    ]
+    return _existing_file(candidates)
+
+
+def adb_devices(adb):
+    """[(serial, state, model)] dari `adb devices -l`; [] bila tidak ada/gagal."""
+    if not adb:
+        return []
+    try:
+        proc = subprocess.run([adb, "devices", "-l"], capture_output=True, text=True,
+                              timeout=15, **_hidden_kwargs())
+    except Exception:
+        return []
+    rows = []
+    for line in (proc.stdout or "").splitlines()[1:]:
+        match = re.match(r"(.+?)\s+(device|unauthorized|offline)\b", line.strip())
+        if not match:
+            continue
+        serial, state = match.group(1).strip(), match.group(2)
+        model_match = re.search(r"\bmodel:(\S+)", line)
+        model = model_match.group(1).replace("_", " ") if model_match else "?"
+        rows.append((serial, state, model))
+    # Entri mDNS duplikat untuk HP yang sama: pertahankan yang pertama
+    # (biasanya serial IP WiFi-ADB) supaya daftar tidak dobel.
+    seen, out = set(), []
+    for serial, state, model in rows:
+        key = (state, model)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((serial, state, model))
+    return out
+
+
+def running_scrcpy_serials():
+    """{serial: pid} proses scrcpy yang SUDAH jalan (read-only via CIM).
+
+    Hanya untuk peringatan di panel (HP sedang dipakai instance lain).
+    Proses-proses itu tidak pernah dimatikan oleh aplikasi.
+    """
+    found = {}
+    try:
+        ps = ("Get-CimInstance Win32_Process -Filter \"Name='scrcpy.exe'\" | "
+              "ForEach-Object { \"$($_.ProcessId)|$($_.CommandLine)\" }")
+        proc = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                              capture_output=True, text=True, timeout=20,
+                              **_hidden_kwargs())
+        for line in (proc.stdout or "").splitlines():
+            if "|" not in line:
+                continue
+            pid_text, cmdline = line.split("|", 1)
+            match = (re.search(r"--serial=([^\s\"]+)", cmdline)
+                     or re.search(r"(?:^|\s)-s\s+([^\s\"]+)", cmdline))
+            if match and pid_text.strip().isdigit():
+                found[match.group(1)] = int(pid_text.strip())
+    except Exception:
+        pass
+    return found
+
+
+_SCRCPY_HELP_CACHE = {}
+
+
+def scrcpy_help_text(scrcpy):
+    """Teks `scrcpy --help` (di-cache) untuk mendeteksi dukungan flag."""
+    if scrcpy in _SCRCPY_HELP_CACHE:
+        return _SCRCPY_HELP_CACHE[scrcpy]
+    text = ""
+    try:
+        proc = subprocess.run([scrcpy, "--help"], capture_output=True, text=True,
+                              timeout=20, **_hidden_kwargs())
+        text = (proc.stdout or "") + (proc.stderr or "")
+    except Exception:
+        text = ""
+    _SCRCPY_HELP_CACHE[scrcpy] = text
+    return text
+
+
+def build_scrcpy_args(scrcpy, serial, mode, facing, help_text=None):
+    """Argumen instance scrcpy MILIK aplikasi (judul jendela khusus).
+
+    Judul 'RTMPGEN Kamera HP' membuat instance aplikasi tampil sebagai sumber
+    terpisah di OBS Window Capture dari scrcpy manual pengguna.
+    """
+    if help_text is None:
+        help_text = scrcpy_help_text(scrcpy)
+    args = [scrcpy]
+    if serial:
+        args.append(f"--serial={serial}")
+    if "--window-title" in help_text:
+        args.append("--window-title=RTMPGEN Kamera HP")
+    if mode in ("Kamera + Mic", "Kamera saja"):
+        if "--video-source" in help_text:
+            args += ["--video-source=camera"]
+        elif "--camera" in help_text:
+            args.append("--camera")
+        if "--camera-facing" in help_text:
+            args.append(f"--camera-facing={'front' if facing == 'Depan' else 'back'}")
+    if mode == "Mic saja" and "--no-video" in help_text:
+        args.append("--no-video")
+    if mode in ("Kamera + Mic", "Mic saja") and "--audio-source" in help_text:
+        args += ["--audio-source=mic"]
+    if mode == "Kamera saja" and "--no-audio" in help_text:
+        args.append("--no-audio")
+    return args
+
+
+def _download_file(url, dest, timeout=180):
+    req = urllib.request.Request(url, headers={"User-Agent": "RTMPGEN-PX-TIKTOK"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp, open(dest, "wb") as fh:
+        shutil.copyfileobj(resp, fh, length=1024 * 256)
+
+
+def _extract_zip(zip_path, dest):
+    os.makedirs(dest, exist_ok=True)
+    with zipfile.ZipFile(zip_path) as zf:
+        zf.extractall(dest)
+
+
+def download_phone_tools():
+    """Unduh ADB (platform-tools resmi) + scrcpy resmi ke folder tools aplikasi.
+
+    Instalasi aplikasi sendiri di rtmp-pc/tools, terpisah dari scrcpy manual
+    pengguna di Downloads/PATH. Mengembalikan (adb, scrcpy).
+    """
+    dest = phone_tools_dir()
+    os.makedirs(dest, exist_ok=True)
+    adb = find_adb_exe()
+    if not adb:
+        zip_path = os.path.join(dest, "platform-tools-latest-windows.zip")
+        _download_file("https://dl.google.com/android/repository/platform-tools-latest-windows.zip",
+                       zip_path)
+        _extract_zip(zip_path, dest)
+        adb = find_adb_exe()
+    scr = find_scrcpy_exe()
+    # Pakai salinan aplikasi sendiri bila sudah ada di tools; unduh scrcpy resmi
+    # hanya bila belum ada salinan aplikasi (exe milik pengguna di Downloads
+    # tetap bisa dipakai sebagai fallback oleh find_scrcpy_exe).
+    own = _existing_file([os.path.join(dest, "scrcpy.exe")] + sorted(
+        glob.glob(os.path.join(dest, "scrcpy-win64-*", "scrcpy.exe")), reverse=True))
+    if not own:
+        req = urllib.request.Request(
+            "https://api.github.com/repos/Genymobile/scrcpy/releases/latest",
+            headers={"User-Agent": "RTMPGEN-PX-TIKTOK",
+                     "Accept": "application/vnd.github+json"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            release = json.loads(resp.read().decode("utf-8", "replace"))
+        asset = next((a for a in release.get("assets", [])
+                      if str(a.get("name", "")).startswith("scrcpy-win64-")
+                      and str(a.get("name", "")).endswith(".zip")), None)
+        if not asset:
+            if not scr:
+                raise RuntimeError("aset scrcpy win64 tidak ditemukan di rilis terbaru")
+        else:
+            try:
+                zip_path = os.path.join(dest, asset["name"])
+                _download_file(asset["browser_download_url"], zip_path)
+                _extract_zip(zip_path, dest)
+                scr = find_scrcpy_exe()
+            except Exception:
+                if not scr:
+                    raise
+    if not adb:
+        raise RuntimeError("unduhan selesai tetapi adb.exe belum ditemukan")
+    if not scr:
+        raise RuntimeError("unduhan selesai tetapi scrcpy.exe belum ditemukan")
+    return adb, scr
 
 BG = "#0e1116"
 FG = "#e8e8ee"
@@ -893,7 +1117,12 @@ class App:
         self.tts_queue = None
         self.live_start = None
         self._rtmp_busy = False
+        self._rtmp_live_active = False
+        self._pending_monitor = False
+        self.rtmp_url_var = tk.StringVar(value="")
         self._rtmp_menu = None
+        self._phone_media_win = None
+        self._phone_proc = None
         self._login_proc = None
         self._login_port = None
         self._tiktok_log = QueueLogHandler(self.ui_q)
@@ -1066,12 +1295,9 @@ class App:
         rtmp_row.pack(fill="x", pady=(6, 0))
         tk.Label(rtmp_row, text="RTMP PC", bg=CARD, fg=MUTED,
                  font=("Segoe UI", 8, "bold")).pack(side="left")
-        self.rtmp_btn = ttk.Button(rtmp_row, text="\u25b6 Buat RTMP", style="Small.TButton",
-                                   command=self.rtmp_live_start)
-        self.rtmp_btn.pack(side="left", padx=(8, 0))
-        self.end_btn = ttk.Button(rtmp_row, text="\u25a0 End Live", style="Small.TButton",
-                                  command=self.rtmp_live_end)
-        self.end_btn.pack(side="left", padx=(6, 0))
+        self.live_toggle_btn = ttk.Button(rtmp_row, text="\u25b6 LIVE", style="Accent.TButton",
+                                          command=self.toggle_live)
+        self.live_toggle_btn.pack(side="left", padx=(8, 0))
         self.menu_btn = ttk.Button(rtmp_row, text="\u2699 Menu RTMP", style="Small.TButton",
                                    command=self.open_rtmp_menu)
         self.menu_btn.pack(side="left", padx=(6, 0))
@@ -1084,6 +1310,19 @@ class App:
             font=("Segoe UI", 8), anchor="e",
         )
         self.rtmp_status_label.pack(side="right", fill="x", expand=True, padx=(8, 0))
+
+        # ---- hasil generate RTMP + tombol salin ----
+        hasil_row = tk.Frame(card, bg=CARD)
+        hasil_row.pack(fill="x", pady=(4, 0))
+        tk.Label(hasil_row, text="Hasil RTMP", bg=CARD, fg=MUTED,
+                 font=("Segoe UI", 8, "bold")).pack(side="left")
+        self.rtmp_url_entry = ttk.Entry(hasil_row, textvariable=self.rtmp_url_var,
+                                        state="readonly")
+        self.rtmp_url_entry.pack(side="left", fill="x", expand=True, padx=(8, 6))
+        ttk.Button(hasil_row, text="Salin", style="Small.TButton",
+                   command=self._copy_rtmp_url).pack(side="left")
+        ttk.Button(hasil_row, text="Kamera HP", style="Small.TButton",
+                   command=self.open_phone_media).pack(side="left", padx=(6, 0))
 
         # ---- Server AI 9router (STB) - konfigurasi langsung di aplikasi ----
         ai_head = tk.Frame(card, bg=CARD)
@@ -1351,10 +1590,20 @@ class App:
                         dlg._set_status(text, "ok" if tag == "ok" else "err")
                 except Exception:
                     pass
+        elif kind == "phone_status":
+            dlg = getattr(self, "_phone_media_win", None)
+            if dlg is not None:
+                try:
+                    if dlg.winfo_exists():
+                        dlg.status_var.set(text)
+                        dlg._sync_buttons()
+                except Exception:
+                    pass
+        elif kind == "rtmp_url":
+            self.rtmp_url_var.set(tag)
         elif kind == "login_done":
             self._rtmp_busy = False
-            self.rtmp_btn.config(state="normal")
-            self.end_btn.config(state="normal")
+            self._update_live_toggle()
             self.login_btn.config(state="normal")
             self.rtmp_status_var.set(text)
             self.rtmp_status_label.configure(
@@ -1373,8 +1622,20 @@ class App:
             self.ai_status_var.set(text)
         elif kind == "rtmp_done":
             self._rtmp_busy = False
-            self.rtmp_btn.config(state="normal")
-            self.end_btn.config(state="normal")
+            if tag == "ok":
+                self._rtmp_live_active = True
+                if text:
+                    self.rtmp_url_var.set(text)
+            elif tag == "off":
+                self._rtmp_live_active = False
+                self.rtmp_url_var.set("")
+            self._update_live_toggle()
+            if tag == "ok" and self._pending_monitor:
+                self._pending_monitor = False
+                if not self._monitoring_active():
+                    self.start()
+            elif tag == "":
+                self._pending_monitor = False
 
     def _drain(self):
         try:
@@ -1426,13 +1687,17 @@ class App:
             self.status.set("Menghentikan...")
 
     # ---------- RTMP lokal di PC (generate_rtmp.py, pengganti stblive / stblive end) ----------
-    def rtmp_live_start(self):
-        """Tombol Buat RTMP: generate stream key baru di PC + salin URL lengkap."""
+    def rtmp_live_start(self, start_monitor=False):
+        """Generate stream key baru di PC + salin URL lengkap.
+
+        start_monitor=True (tombol LIVE): pantauan komentar/TTS dimulai
+        otomatis setelah generate berhasil.
+        """
         if self._rtmp_busy:
             return
         self._rtmp_busy = True
-        self.rtmp_btn.config(state="disabled")
-        self.end_btn.config(state="disabled")
+        self._pending_monitor = bool(start_monitor and not self._monitoring_active())
+        self._update_live_toggle()
         self.rtmp_status_var.set("membuat RTMP di PC ...")
         self.rtmp_status_label.configure(fg=MUTED)
         threading.Thread(target=self._rtmp_live_start_worker, daemon=True).start()
@@ -1442,11 +1707,72 @@ class App:
         if self._rtmp_busy:
             return
         self._rtmp_busy = True
-        self.rtmp_btn.config(state="disabled")
-        self.end_btn.config(state="disabled")
+        self._update_live_toggle()
         self.rtmp_status_var.set("menutup live ...")
         self.rtmp_status_label.configure(fg=MUTED)
         threading.Thread(target=self._rtmp_live_end_worker, daemon=True).start()
+
+    def _monitoring_active(self):
+        worker = getattr(self, "worker", None)
+        return bool(worker is not None and worker.is_alive())
+
+    def _update_live_toggle(self):
+        """Selaraskan satu tombol LIVE/End Live di jendela utama dan Menu RTMP."""
+        text = "\u25a0 End Live" if self._rtmp_live_active else "\u25b6 LIVE"
+        state = "disabled" if self._rtmp_busy else "normal"
+        btn = getattr(self, "live_toggle_btn", None)
+        if btn is not None:
+            try:
+                btn.config(text=text, state=state)
+            except Exception:
+                pass
+        dlg = getattr(self, "_rtmp_menu", None)
+        if dlg is not None:
+            try:
+                if dlg.winfo_exists() and getattr(dlg, "live_toggle_btn", None) is not None:
+                    dlg.live_toggle_btn.config(text=text, state=state)
+            except Exception:
+                pass
+
+    def toggle_live(self):
+        """Satu tombol LIVE/End Live: tekan LIVE = auto-generate key (+ mulai
+        pantau bila belum jalan); tekan End Live = stop semuanya."""
+        if self._rtmp_busy:
+            return
+        if self._rtmp_live_active:
+            self.end_live_all()
+            return
+        if not self.user_var.get().strip():
+            messagebox.showerror(APP_TITLE, "Isi username TikTok dulu.")
+            return
+        self.rtmp_live_start(start_monitor=True)
+
+    def end_live_all(self):
+        """Stop semua: hentikan pantauan/TTS lalu akhiri room RTMP."""
+        if self._monitoring_active():
+            self.stop()
+        self.rtmp_live_end()
+
+    def _copy_rtmp_url(self):
+        """Salin URL hasil generate dari kolom Hasil RTMP ke clipboard."""
+        url = self.rtmp_url_var.get().strip()
+        if not url:
+            self.rtmp_status_var.set("Belum ada URL RTMP - tekan LIVE dulu")
+            self.rtmp_status_label.configure(fg=MUTED)
+            return
+        if set_clipboard_text(url):
+            pesan = "[rtmp] URL RTMP disalin dari kolom Hasil RTMP."
+        else:
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(url)
+                self.root.update_idletasks()
+            except Exception:
+                pass
+            pesan = "[rtmp] URL RTMP disalin lewat clipboard aplikasi."
+        self.ui_q.put(("log", "info", pesan))
+        self.rtmp_status_var.set("URL RTMP disalin ke clipboard")
+        self.rtmp_status_label.configure(fg="#7ee787")
 
     def open_rtmp_menu(self):
         """Buka jendela Menu RTMP (pengaturan generator di PC, pengganti menu CLI)."""
@@ -1461,6 +1787,97 @@ class App:
             except Exception:
                 pass
         self._rtmp_menu = RtmpMenu(self)
+
+    def open_phone_media(self):
+        """Buka panel Kamera/Mic HP via ADB (instance scrcpy aplikasi sendiri)."""
+        win = getattr(self, "_phone_media_win", None)
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.deiconify()
+                    win.lift()
+                    win.focus_set()
+                    return
+            except Exception:
+                pass
+        self._phone_media_win = PhoneMediaWindow(self)
+
+    def phone_devices(self):
+        """Daftar perangkat ADB saat ini: [(serial, state, model)]."""
+        adb = find_adb_exe()
+        return adb_devices(adb) if adb else []
+
+    def start_phone_media(self, serial, mode, facing):
+        """Mulai instance scrcpy MILIK aplikasi (proses manual user tidak disentuh).
+
+        Mengembalikan True bila proses aplikasi berhasil diluncurkan.
+        """
+        adb = find_adb_exe()
+        scr = find_scrcpy_exe()
+        if not adb or not scr:
+            self.ui_q.put(("phone_status", "err",
+                           "ADB/scrcpy belum ada - klik Unduh Tools di panel ini"))
+            self.ui_q.put(("log", "error",
+                           "[hp] ADB/scrcpy tidak ditemukan. Klik Unduh Tools "
+                           "(unduh resmi ke folder tools aplikasi), atau pasang "
+                           "scrcpy lalu Refresh perangkat."))
+            return False
+        if self._phone_proc is not None and self._phone_proc.poll() is None:
+            self.ui_q.put(("phone_status", "err",
+                           "Scrcpy aplikasi sudah jalan - Stop dulu untuk ganti mode"))
+            return False
+        running = running_scrcpy_serials()
+        if serial and serial in running:
+            self.ui_q.put(("log", "info",
+                           f"[hp] Perhatian: HP ini sedang dipakai scrcpy lain "
+                           f"(PID {running[serial]}). Instance aplikasi tetap "
+                           "dijalankan terpisah; scrcpy lain TIDAK dimatikan. "
+                           "Bila tampilan HP dobel/berbenturan, hentikan yang "
+                           "manual dulu secara manual."))
+            self.ui_q.put(("phone_status", "err",
+                           f"HP sedang dipakai scrcpy lain (PID {running[serial]}) - "
+                           "instance aplikasi tetap terpisah"))
+        args = build_scrcpy_args(scr, serial, mode, facing)
+        self.ui_q.put(("log", "info",
+                       "[hp] memulai scrcpy aplikasi: " + " ".join(args[1:])))
+        try:
+            self._phone_proc = subprocess.Popen(
+                args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL)
+        except Exception as exc:
+            self._phone_proc = None
+            self.ui_q.put(("phone_status", "err", f"Gagal memulai scrcpy: {exc}"))
+            self.ui_q.put(("log", "error", f"[hp] Gagal memulai scrcpy aplikasi: {exc}"))
+            return False
+        self.ui_q.put(("phone_status", "ok",
+                       "Scrcpy aplikasi jalan - di OBS pilih jendela "
+                       "'RTMPGEN Kamera HP' pada Window Capture"))
+        self.ui_q.put(("log", "say",
+                       "[hp] Scrcpy aplikasi jalan (judul RTMPGEN Kamera HP). "
+                       "Di OBS: Window Capture -> pilih jendela itu."))
+        return True
+
+    def stop_phone_media(self):
+        """Matikan HANYA proses scrcpy yang diluncurkan aplikasi (PID sendiri)."""
+        proc = getattr(self, "_phone_proc", None)
+        self._phone_proc = None
+        if proc is None:
+            self.ui_q.put(("phone_status", "err", "Scrcpy aplikasi tidak sedang jalan"))
+            return
+        try:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except Exception:
+                    subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                                   capture_output=True, timeout=15, **_hidden_kwargs())
+        except Exception:
+            pass
+        self.ui_q.put(("phone_status", "ok", "Scrcpy aplikasi berhenti"))
+        self.ui_q.put(("log", "info",
+                       "[hp] Scrcpy aplikasi dihentikan. "
+                       "Proses scrcpy lain (manual) tidak disentuh."))
 
     def _save_ai_server(self):
         """Simpan Server AI (URL 9router + key + model Agent) ke ai_server.json."""
@@ -1516,8 +1933,7 @@ class App:
             self.ui_q.put(("log", "info", "[login] RTMP/login lain masih diproses."))
             return
         self._rtmp_busy = True
-        self.rtmp_btn.config(state="disabled")
-        self.end_btn.config(state="disabled")
+        self._update_live_toggle()
         self.login_btn.config(state="disabled")
         dlg = self._rtmp_menu
         if dlg is not None:
@@ -1669,6 +2085,7 @@ class App:
             self._login_port = None
 
     def _rtmp_live_start_worker(self):
+        done_tag = ""
         try:
             self.ui_q.put(("log", "info", "[rtmp] membaca config.json PC ..."))
             if rtmpgen is None:
@@ -1697,6 +2114,7 @@ class App:
             except Exception as exc:
                 self.ui_q.put(("log", "info", f"[rtmp] gagal simpan hasil: {exc}"))
             url = str(result.get("fullRtmpUrl") or "")
+            self.ui_q.put(("rtmp_url", url, ""))
             if set_clipboard_text(url):
                 self.ui_q.put(("clipboard", "", "[rtmp] URL lengkap sudah disalin ke clipboard."))
             else:
@@ -1708,14 +2126,16 @@ class App:
                            "Stream Key KOSONGKAN."))
             if result.get("shareUrl"):
                 self.ui_q.put(("log", "info", f"[rtmp] Share: {result['shareUrl']}"))
+            done_tag = "ok"
             self.ui_q.put(("rtmp_status", "ok", "RTMP siap - URL disalin ke clipboard"))
         except Exception as exc:
-            self.ui_q.put(("log", "error", f"[rtmp] Buat RTMP gagal: {exc}"))
-            self.ui_q.put(("rtmp_status", "err", "Gagal buat RTMP"))
+            self.ui_q.put(("log", "error", f"[rtmp] Generate RTMP gagal: {exc}"))
+            self.ui_q.put(("rtmp_status", "err", "Gagal generate RTMP"))
         finally:
-            self.ui_q.put(("rtmp_done", "", ""))
+            self.ui_q.put(("rtmp_done", done_tag, ""))
 
     def _rtmp_live_end_worker(self):
+        done_tag = ""
         try:
             try:
                 chk = subprocess.run(
@@ -1792,6 +2212,7 @@ class App:
             set_clipboard_text("")
             self.ui_q.put(("clipboard", "", "[rtmp] Key lama dinonaktifkan dan clipboard dikosongkan."))
             self.ui_q.put(("log", "info", "[rtmp] Ingat: kosongkan juga Server/Stream Key di OBS."))
+            done_tag = "off"
             self.ui_q.put(("rtmp_status", "ok" if finish_ok else "err",
                            "Live berakhir - key lama nonaktif" if finish_ok
                            else "End live selesai dengan peringatan"))
@@ -1799,10 +2220,14 @@ class App:
             self.ui_q.put(("log", "error", f"[rtmp] End Live gagal: {exc}"))
             self.ui_q.put(("rtmp_status", "err", "Gagal end live"))
         finally:
-            self.ui_q.put(("rtmp_done", "", ""))
+            self.ui_q.put(("rtmp_done", done_tag, ""))
 
     def on_close(self):
         self.stop()
+        try:
+            self.stop_phone_media()
+        except Exception:
+            pass
         self.video.stop()
         self.root.destroy()
 
@@ -1874,7 +2299,6 @@ class App:
             state["last_packet"] = time.monotonic()
             self.ui_q.put(("signal", "#22c55e", "LIVE ONLINE - tersambung"))
             self.ui_q.put(("status", "", f"Tersambung ke LIVE @{username}"))
-            self.ui_q.put(("chat", "system", f"Tersambung ke LIVE @{username}"))
             start = await asyncio.to_thread(get_live_start_epoch, username)
             self.ui_q.put(("live_start", str(start or int(time.time())), ""))
             try:
@@ -1890,7 +2314,6 @@ class App:
             state["connected"] = False
             self.ui_q.put(("signal", "#ef4444", "TERPUTUS - menyambung ulang..."))
             self.ui_q.put(("status", "", "Terputus dari LIVE, menyambung ulang..."))
-            self.ui_q.put(("chat", "system", "Terputus dari LIVE"))
 
         @client.on(JoinEvent)
         async def on_join(event: JoinEvent) -> None:
@@ -2158,6 +2581,7 @@ class RtmpMenu(tk.Toplevel):
         self.loading = True
         self._closing = False
         self._build()
+        self.app._rtmp_menu = self
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.after(80, self._pump)
         self.after(30, self._load_state)
@@ -2287,20 +2711,28 @@ class RtmpMenu(tk.Toplevel):
 
         acts = tk.Frame(frm, bg=BG)
         acts.pack(fill="x", pady=(2, 4))
-        self.gen_btn = ttk.Button(acts, text="\u25b6 Generate stream key", style="Small.TButton",
-                                  command=self._generate)
-        self.gen_btn.pack(side="left")
+        self.live_toggle_btn = ttk.Button(acts, text="\u25b6 LIVE", style="Accent.TButton",
+                                          command=self._toggle_live)
+        self.live_toggle_btn.pack(side="left")
+        ttk.Button(acts, text="Kamera HP", style="Small.TButton",
+                   command=self.app.open_phone_media).pack(side="left", padx=(6, 0))
         self.test_btn = ttk.Button(acts, text="Tes koneksi", style="Small.TButton",
                                    command=self._test_conn)
         self.test_btn.pack(side="left", padx=(6, 0))
-        self.end_btn = ttk.Button(acts, text="\u25a0 End stream", style="Small.TButton",
-                                  command=self._end_stream)
-        self.end_btn.pack(side="left", padx=(6, 0))
         self.reset_btn = ttk.Button(acts, text="\u21ba Reset default", style="Small.TButton",
                                     command=self._reset_default)
         self.reset_btn.pack(side="left", padx=(6, 0))
         ttk.Button(acts, text="Tutup", style="Small.TButton",
                    command=self._close).pack(side="right")
+
+        hasil_row = tk.Frame(frm, bg=BG)
+        hasil_row.pack(fill="x", pady=(0, 4))
+        tk.Label(hasil_row, text="Hasil RTMP", bg=BG, fg=MUTED,
+                 font=("Segoe UI", 8, "bold")).pack(side="left")
+        ttk.Entry(hasil_row, textvariable=self.app.rtmp_url_var,
+                  state="readonly").pack(side="left", fill="x", expand=True, padx=(8, 6))
+        ttk.Button(hasil_row, text="Salin", style="Small.TButton",
+                   command=self._copy_rtmp_url).pack(side="left")
 
         log_card = tk.Frame(frm, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
         log_card.pack(fill="both", expand=True)
@@ -2645,21 +3077,17 @@ class RtmpMenu(tk.Toplevel):
         self._save({"output": name}, f"Output = {name}")
 
     # ---------- action handlers ----------
-    def _generate(self):
+    def _toggle_live(self):
+        """Satu tombol LIVE/End Live (sama dengan tombol di jendela utama)."""
         if self.app._rtmp_busy:
-            self._set_status("RTMP masih diproses...", "busy")
+            self._set_status("RTMP/login masih diproses ...", "busy")
             return
-        self.app.rtmp_live_start()
-        self._log("[rtmp] Generate stream key dijalankan (log lengkap di panel LOG utama).", "say")
-        self._set_status("generate stream key ...", "busy")
+        self._set_status("memproses LIVE/End Live ...", "busy")
+        self._log("[rtmp] Tombol LIVE/End Live ditekan (detail di panel LOG utama).", "say")
+        self.app.toggle_live()
 
-    def _end_stream(self):
-        if self.app._rtmp_busy:
-            self._set_status("RTMP masih diproses...", "busy")
-            return
-        self.app.rtmp_live_end()
-        self._log("[rtmp] End stream dijalankan (unpublish + finish API, log di panel LOG utama).", "say")
-        self._set_status("menutup stream ...", "busy")
+    def _copy_rtmp_url(self):
+        self.app._copy_rtmp_url()
 
     def _test_conn(self):
         self._set_status("tes koneksi server TikTok ...", "busy")
@@ -2695,6 +3123,192 @@ class RtmpMenu(tk.Toplevel):
         self._closing = True
         try:
             self.app._rtmp_menu = None
+        except Exception:
+            pass
+        self.destroy()
+
+
+class PhoneMediaWindow(tk.Toplevel):
+    """Panel Kamera/Mic HP via ADB untuk OBS (instance scrcpy aplikasi sendiri).
+
+    Setup langsung di aplikasi: unduh tools (folder aplikasi sendiri), pilih
+    perangkat, mode kamera/mic, Mulai/Stop. Scrcpy manual pengguna yang sedang
+    jalan tidak pernah dimatikan; Stop hanya mematikan proses milik aplikasi.
+    """
+
+    def __init__(self, app):
+        super().__init__(app.root)
+        self.app = app
+        self.title("Kamera/Mic HP via ADB (OBS)")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w, h = min(640, sw - 50), min(600, sh - 90)
+        self.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(12, (sh - h) // 2)}")
+        self.minsize(540, 480)
+        self.configure(bg=BG)
+        set_dark_titlebar(self)
+        self._downloading = False
+        self._device_serials = []
+        self._device_states = []
+
+        self.mode_var = tk.StringVar(value="Kamera + Mic")
+        self.facing_var = tk.StringVar(value="Belakang")
+        self.device_var = tk.StringVar(value="")
+        self.status_var = tk.StringVar(value="")
+
+        frm = tk.Frame(self, bg=BG)
+        frm.pack(fill="both", expand=True, padx=12, pady=8)
+        tk.Label(frm, text="Kamera / Mic HP via ADB", bg=BG, fg=FG,
+                 font=("Segoe UI", 14, "bold"), anchor="w").pack(fill="x")
+        tk.Label(frm, textvariable=self.status_var, bg=BG, fg=MUTED,
+                 font=("Segoe UI", 8), anchor="w", justify="left", wraplength=600).pack(fill="x", pady=(2, 6))
+
+        form = tk.Frame(frm, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        form.pack(fill="x", pady=(0, 6))
+        body = tk.Frame(form, bg=CARD)
+        body.pack(fill="x", padx=12, pady=8)
+        body.columnconfigure(1, weight=1)
+
+        def lbl(row, text):
+            tk.Label(body, text=text, bg=CARD, fg=MUTED, font=("Segoe UI", 8),
+                     anchor="w").grid(row=row, column=0, sticky="w", padx=(0, 8), pady=2)
+
+        lbl(0, "Mode")
+        ttk.Combobox(body, state="readonly", textvariable=self.mode_var,
+                     values=["Kamera + Mic", "Kamera saja", "Mic saja"]).grid(
+                         row=0, column=1, sticky="ew", pady=2)
+        lbl(1, "Kamera")
+        ttk.Combobox(body, state="readonly", textvariable=self.facing_var,
+                     values=["Belakang", "Depan"]).grid(row=1, column=1, sticky="ew", pady=2)
+        lbl(2, "Perangkat")
+        self.device_box = ttk.Combobox(body, state="readonly", textvariable=self.device_var,
+                                       values=[])
+        self.device_box.grid(row=2, column=1, sticky="ew", pady=2)
+        ttk.Button(body, text="Refresh", style="Small.TButton",
+                   command=self._refresh_devices).grid(row=2, column=2, padx=(6, 0), pady=2)
+
+        tk.Label(frm,
+                 text="Cara pakai: 1) Aktifkan USB/WiFi debugging di HP (USB disarankan). "
+                      "2) Hubungkan HP, klik Refresh, pilih perangkat. "
+                      "3) Klik Mulai. Di OBS tambahkan Window Capture lalu pilih jendela "
+                      "'RTMPGEN Kamera HP'. Untuk suara mic HP, pilih mode Mic/Kamera+Mic "
+                      "lalu tangkap audio scrcpy di OBS (Application Audio Capture: scrcpy, "
+                      "atau mic menghadapi PC). Stop di panel ini hanya mematikan instance "
+                      "aplikasi; scrcpy manual lain tidak disentuh.",
+                 bg=BG, fg=MUTED, font=("Segoe UI", 8), anchor="w", justify="left",
+                 wraplength=600).pack(fill="x", pady=(0, 6))
+
+        btns = tk.Frame(frm, bg=BG)
+        btns.pack(fill="x")
+        self.start_btn = ttk.Button(btns, text="Mulai", style="Accent.TButton",
+                                    command=self._start_phone)
+        self.start_btn.pack(side="left")
+        self.stop_btn = ttk.Button(btns, text="Stop", style="Small.TButton",
+                                   command=self._stop_phone)
+        self.stop_btn.pack(side="left", padx=(6, 0))
+        self.dl_btn = ttk.Button(btns, text="Unduh Tools", style="Small.TButton",
+                                 command=self._download_tools)
+        self.dl_btn.pack(side="left", padx=(6, 0))
+        ttk.Button(btns, text="Tutup", style="Small.TButton",
+                   command=self._close).pack(side="right")
+
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self._refresh_devices()
+
+    # ---------- perangkat & tools ----------
+    def _refresh_devices(self):
+        adb = find_adb_exe()
+        scr = find_scrcpy_exe()
+        devices = adb_devices(adb) if adb else []
+        running = running_scrcpy_serials()
+        self._device_serials = []
+        self._device_states = []
+        labels = []
+        for serial, state, model in devices:
+            self._device_serials.append(serial)
+            self._device_states.append(state)
+            label = f"{model} — {serial}"
+            if state != "device":
+                label += f" ({state})"
+            if serial in running:
+                label += f" [dipakai scrcpy lain PID {running[serial]}]"
+            labels.append(label)
+        self.device_box["values"] = tuple(labels) if labels else ("(tidak ada perangkat terhubung)",)
+        first_ok = next((i for i, s in enumerate(self._device_states) if s == "device"), None)
+        pick = first_ok if first_ok is not None else 0
+        if labels:
+            self.device_box.current(pick)
+            self.device_var.set(labels[pick])
+        else:
+            self.device_var.set("(tidak ada perangkat terhubung)")
+        if not adb or not scr:
+            self.status_var.set(
+                f"Tools belum lengkap (ADB: {'ada' if adb else 'tidak ditemukan'}, "
+                f"scrcpy: {'ada' if scr else 'tidak ditemukan'}) - klik Unduh Tools")
+        elif not devices:
+            self.status_var.set("ADB siap - hubungkan HP (USB debugging), lalu Refresh")
+        elif first_ok is None:
+            self.status_var.set("Perangkat terdeteksi tapi belum terotorisasi - "
+                                "izinkan debugging di layar HP, lalu Refresh")
+        else:
+            self.status_var.set(f"{len(devices)} perangkat terdeteksi via ADB")
+        self._sync_buttons()
+
+    def _selected_serial(self):
+        idx = self.device_box.current()
+        if 0 <= idx < len(self._device_serials) and self._device_states[idx] == "device":
+            return self._device_serials[idx]
+        return ""
+
+    def _sync_buttons(self):
+        try:
+            proc = getattr(self.app, "_phone_proc", None)
+            running = proc is not None and proc.poll() is None
+        except Exception:
+            running = False
+        try:
+            self.start_btn.config(state="disabled" if (running or self._downloading) else "normal")
+            self.stop_btn.config(state="normal" if running else "disabled")
+            self.dl_btn.config(state="disabled" if self._downloading else "normal")
+        except Exception:
+            pass
+
+    # ---------- aksi ----------
+    def _start_phone(self):
+        serial = self._selected_serial()
+        if not serial:
+            self.status_var.set("Pilih perangkat yang sudah terotorisasi (Refresh dulu)")
+            return
+        self.app.start_phone_media(serial, self.mode_var.get(), self.facing_var.get())
+        self._sync_buttons()
+
+    def _stop_phone(self):
+        self.app.stop_phone_media()
+        self._sync_buttons()
+
+    def _download_tools(self):
+        if self._downloading:
+            return
+        self._downloading = True
+        self.status_var.set("Mengunduh ADB + scrcpy resmi ke folder tools aplikasi ...")
+        self._sync_buttons()
+        threading.Thread(target=self._download_worker, daemon=True).start()
+
+    def _download_worker(self):
+        try:
+            adb, scr = download_phone_tools()
+            self.app.ui_q.put(("log", "say",
+                               f"[hp] Tools siap di folder aplikasi: adb={adb} | scrcpy={scr}"))
+            self.app.ui_q.put(("phone_status", "ok",
+                               "Tools siap - klik Refresh perangkat"))
+        except Exception as exc:
+            self.app.ui_q.put(("log", "error", f"[hp] Unduh tools gagal: {exc}"))
+            self.app.ui_q.put(("phone_status", "err", f"Unduh gagal: {exc}"))
+        finally:
+            self._downloading = False
+
+    def _close(self):
+        try:
+            self.app._phone_media_win = None
         except Exception:
             pass
         self.destroy()

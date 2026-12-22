@@ -7,11 +7,18 @@ tidak perlu STB.
 
 ## Fitur
 
-- **▶ Buat RTMP** — generate stream key TikTok baru di PC (`generate_rtmp.py`, tanpa GUI,
-  murni Python standard library) lalu salin URL lengkap ke clipboard: tempel di
-  OBS → Settings → Stream → Server, Stream Key dikosongkan.
-- **■ End Live** — unpublish RTMP secara rapi (ffmpeg 2 detik), tutup room lewat API,
-  arsipkan `last_stream.json` lama, kosongkan clipboard.
+- **Satu tombol ▶ LIVE / ■ End Live** — tekan LIVE: stream key TikTok di-generate otomatis
+  di PC (`generate_rtmp.py`, tanpa GUI, murni Python standard library), URL lengkap tampil
+  di kolom **Hasil RTMP** dan tersalin ke clipboard (tempel di OBS → Settings → Stream →
+  Server, Stream Key dikosongkan), lalu pantauan komentar mulai bila belum jalan.
+  Tekan ■ End Live: pantauan/TTS dan RTMP berhenti semua — unpublish RTMP secara rapi
+  (ffmpeg 2 detik), tutup room lewat API, arsipkan `last_stream.json` lama.
+- **Kamera/Mic HP via ADB** — tombol **Kamera HP** membuka panel setup langsung di aplikasi:
+  unduh ADB+scrcpy resmi ke folder `rtmp-pc\tools` (instance aplikasi sendiri), pilih
+  perangkat ADB (USB/WiFi debugging), mode Kamera+Mic/Kamera/Mic, lalu Mulai/Stop.
+  Jendela instance aplikasi berjudul `RTMPGEN Kamera HP` untuk dipilih di OBS
+  Window Capture. Stop hanya mematikan proses milik aplikasi — scrcpy lain yang sedang
+  jalan tidak disentuh.
 - **Login TikTok** — tombol login membuka browser Edge/Chrome ke halaman login TikTok
   dengan profil khusus. Setelah login berhasil (termasuk 2FA bila diminta), cookies
   ditangkap otomatis lewat CDP dan disimpan ke `rtmp-pc\cookies.txt`. Tidak perlu
@@ -19,7 +26,7 @@ tidak perlu STB.
 - **⚙ Menu RTMP** — semua pengaturan generator dalam satu jendela: judul, region,
   topik, dropdown game TikTok (1500 game, dengan kotak **Cari game** untuk menyaring
   berdasarkan nama/potongan id — Enter memilih hasil pertama), replay/close-room/age-restricted,
-  file cookies + status login, nama output, tes koneksi, generate/end, reset.
+  file cookies + status login, nama output, tes koneksi, toggle LIVE/End Live, reset.
 - **Pembaca komentar LIVE** — komentar/gift/follow/join tampil real time berwarna per
   kategori, dibacakan dengan Edge TTS; komentar yang sudah dibaca tidak diulang
   (dedupe per user+teks), ada sapaan penonton, auto-jawab AI, dan terjemahan otomatis.
@@ -46,16 +53,18 @@ tidak perlu STB.
    `OK (... char, session=ya)`. Menutup browser = batal; cookies lama tidak diubah.
 5. Buka **⚙ Menu RTMP**, atur judul live, region, topik, dan game. Semua perubahan
    langsung tersimpan ke `rtmp-pc\config.json`.
-6. Tekan **▶ Buat RTMP**. URL lengkap (server + stream key) otomatis tersalin ke
-   clipboard. Di OBS: Settings → Stream → Server = tempel URL tersebut, Stream Key
+6. Tekan **▶ LIVE**. URL lengkap (server + stream key) tampil di kolom **Hasil RTMP**
+   dan otomatis tersalin ke clipboard (bisa disalin ulang dengan tombol **Salin**).
+   Di OBS: Settings → Stream → Server = tempel URL tersebut, Stream Key
    **kosongkan**, lalu Start Streaming. Bila live ditolak karena key kedaluwarsa,
-   tekan Buat RTMP lagi untuk key baru.
+   akhiri dengan End Live lalu tekan LIVE lagi untuk key baru.
 7. (Opsional) Server AI: isi **URL** dan **Key** pada baris “SERVER AI (9router STB)”
    di kartu kontrol, pilih model di dropdown **Agent**, klik **Simpan AI**, lalu
    **Tes** untuk memastikan endpoint menjawab. Tersimpan ke `rtmp-pc\ai_server.json`
    dan langsung berlaku tanpa restart.
 8. Isi username TikTok → **▶ Mulai Pantau LIVE** untuk membacakan komentar.
-9. Selesai live: Stop Streaming di OBS, lalu **■ End Live** di aplikasi.
+9. Selesai live: Stop Streaming di OBS, lalu tombol yang sama (**■ End Live**) di aplikasi —
+   pantauan/TTS dan RTMP langsung berhenti semua.
 
 ## Cara pasang dari source (developer)
 
@@ -98,7 +107,7 @@ Prioritas Server AI saat aplikasi dibuka: `ai_server.json` > env > config OpenCo
 
 | File | Fungsi |
 | --- | --- |
-| `peyx-tts-popup.py` | aplikasi utama (GUI, antrean TTS, RTMP PC, Menu RTMP, Login TikTok, Server AI) |
+| `peyx-tts-popup.py` | aplikasi utama (GUI, antrean TTS, toggle LIVE/End Live, Menu RTMP, Login TikTok, Kamera HP ADB, Server AI) |
 | `tiktok-comment-tts.py` | inti TTS: persona, sapaan, antrean suara, pembersihan teks |
 | `generate_rtmp.py` | generator RTMP headless (tanpa dependensi pihak ketiga): create room, end room, renew cookies |
 | `build.bat` | build EXE satu file dengan PyInstaller |
