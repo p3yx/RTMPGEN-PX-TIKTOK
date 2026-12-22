@@ -247,12 +247,30 @@ def scrcpy_help_text(scrcpy):
     return text
 
 
-def build_scrcpy_args(scrcpy, serial, mode, facing, help_text=None):
+PHONE_QUALITIES = {"Otomatis": None, "480p": "640x480", "720p": "1280x720", "1080p": "1920x1080"}
+PHONE_SETTING_DEFAULTS = {"video": "Kamera", "facing": "Belakang", "quality": "720p",
+                          "fps": "30", "video_bitrate": "8M", "audio_source": "Mic HP",
+                          "audio_bitrate": "128K"}
+
+
+def build_scrcpy_args(scrcpy, serial, video, facing, quality="720p", fps="30",
+                      video_bitrate="8M", audio_source="Mic HP", audio_bitrate="128K",
+                      help_text=None):
     """Argumen instance scrcpy MILIK aplikasi (judul jendela khusus).
 
     Judul 'RTMPGEN Kamera HP' membuat instance aplikasi tampil sebagai sumber
     terpisah di OBS Window Capture dari scrcpy manual pengguna.
+    video: 'Kamera' | 'Tanpa video'. Nilai mode lama ('Kamera + Mic',
+    'Kamera saja', 'Mic saja') tetap diterima dan dipetakan.
+    audio_source: 'Mic HP' | 'Suara HP' | 'Tanpa suara'.
+    Flag yang tidak didukung versi scrcpy dilewati diam-diam.
     """
+    if video == "Kamera + Mic":
+        video = "Kamera"
+    elif video == "Kamera saja":
+        video, audio_source = "Kamera", "Tanpa suara"
+    elif video == "Mic saja":
+        video = "Tanpa video"
     if help_text is None:
         help_text = scrcpy_help_text(scrcpy)
     args = [scrcpy]
@@ -260,20 +278,127 @@ def build_scrcpy_args(scrcpy, serial, mode, facing, help_text=None):
         args.append(f"--serial={serial}")
     if "--window-title" in help_text:
         args.append("--window-title=RTMPGEN Kamera HP")
-    if mode in ("Kamera + Mic", "Kamera saja"):
+    if video == "Kamera":
         if "--video-source" in help_text:
             args += ["--video-source=camera"]
         elif "--camera" in help_text:
             args.append("--camera")
         if "--camera-facing" in help_text:
             args.append(f"--camera-facing={'front' if facing == 'Depan' else 'back'}")
-    if mode == "Mic saja" and "--no-video" in help_text:
+        size = PHONE_QUALITIES.get(quality)
+        if size and "--camera-size" in help_text:
+            args.append(f"--camera-size={size}")
+        if fps and fps != "Otomatis" and "--camera-fps" in help_text:
+            args.append(f"--camera-fps={fps}")
+        if video_bitrate:
+            if "--video-bit-rate" in help_text:
+                args.append(f"--video-bit-rate={video_bitrate}")
+            elif "-b" in help_text:
+                args += ["-b", video_bitrate]
+    elif "--no-video" in help_text:
         args.append("--no-video")
-    if mode in ("Kamera + Mic", "Mic saja") and "--audio-source" in help_text:
-        args += ["--audio-source=mic"]
-    if mode == "Kamera saja" and "--no-audio" in help_text:
-        args.append("--no-audio")
+    if audio_source == "Tanpa suara":
+        if "--no-audio" in help_text:
+            args.append("--no-audio")
+    elif audio_source:
+        source = "mic" if audio_source == "Mic HP" else "playback"
+        if "--audio-source" in help_text:
+            args.append(f"--audio-source={source}")
+        if audio_bitrate:
+            if "--audio-bit-rate" in help_text:
+                args.append(f"--audio-bit-rate={audio_bitrate}")
+            elif "--audio-bitrate" in help_text:
+                args.append(f"--audio-bitrate={audio_bitrate}")
     return args
+
+
+def phone_settings_path():
+    return rtmp_file("phone_adb.json")
+
+
+def load_phone_settings():
+    """Setting panel Kamera HP (tersimpan otomatis); gabung default."""
+    cfg = dict(PHONE_SETTING_DEFAULTS)
+    try:
+        with open(phone_settings_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+        if isinstance(data, dict):
+            for key in cfg:
+                if data.get(key) is not None:
+                    cfg[key] = str(data[key])
+    except Exception:
+        pass
+    return cfg
+
+
+def save_phone_settings(settings):
+    os.makedirs(rtmp_pc_dir(), exist_ok=True)
+    data = {key: str(settings.get(key, default))
+            for key, default in PHONE_SETTING_DEFAULTS.items()}
+    with open(phone_settings_path(), "w", encoding="utf-8") as fh:
+        json.dump(data, fh, indent=2, ensure_ascii=False)
+    return data
+
+
+def app_icon_path():
+    """File .ico aplikasi: bundel EXE saat frozen, folder script saat dev."""
+    return _existing_file([
+        resource_path("rtmpgen.ico"),
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "rtmpgen.ico"),
+        r"D:\tools\tts\rtmpgen.ico",
+    ])
+
+
+def apply_app_icon(window):
+    """Pasang ikon aplikasi sendiri pada jendela Tk. Best-effort.
+
+    `iconbitmap` Tk tidak selalu memasang ikon kelas jendela di Windows,
+    jadi ditambah jalur Win32 (WM_SETICON + class icon) yang sama dengan
+    yang dipakai untuk jendela scrcpy instance aplikasi.
+    """
+    path = app_icon_path()
+    if not path:
+        return
+    try:
+        window.iconbitmap(path)
+    except Exception:
+        pass
+    if sys.platform == "win32":
+        try:
+            hwnd = int(window.wm_frame(), 16)
+            _set_window_title_icon(hwnd, path)
+        except Exception:
+            pass
+
+
+def _set_window_title_icon(hwnd, icon_path):
+    """Ganti ikon jendela proses lain (instance scrcpy aplikasi) via WM_SETICON.
+
+    Best-effort khusus Windows; kegagalan apa pun hanya mengembalikan False.
+    """
+    if not hwnd or sys.platform != "win32" or not icon_path:
+        return False
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        user32.LoadImageW.restype = ctypes.c_void_p
+        user32.LoadImageW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p,
+                                      ctypes.c_uint, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_uint]
+        user32.SetClassLongPtrW.restype = ctypes.c_void_p
+        user32.SetClassLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int,
+                                            ctypes.c_void_p]
+        ok = False
+        for size, msg_const, gclp in [(32, 0, -34), (48, 1, -14)]:
+            hicon = user32.LoadImageW(None, icon_path, 14, size, size, 0x10)
+            if not hicon:
+                continue
+            user32.SendMessageTimeoutW(hwnd, 0x80, msg_const, hicon, 0, 1000, None)
+            user32.SetClassLongPtrW(hwnd, gclp, ctypes.c_void_p(hicon))
+            ok = True
+        return ok
+    except Exception:
+        return False
 
 
 def _download_file(url, dest, timeout=180):
@@ -1130,6 +1255,7 @@ class App:
         threading.Thread(target=self._watch_inbox, daemon=True).start()
         self._styles()
         self._build()
+        apply_app_icon(root)
         set_dark_titlebar(self.root)
         self.root.after(1000, self._tick_live_timer)
         self.root.after(100, self._drain)
@@ -1802,7 +1928,8 @@ class App:
         adb = find_adb_exe()
         return adb_devices(adb) if adb else []
 
-    def start_phone_media(self, serial, mode, facing):
+    def start_phone_media(self, serial, video, facing, quality="720p", fps="30",
+                          video_bitrate="8M", audio_source="Mic HP", audio_bitrate="128K"):
         """Mulai instance scrcpy MILIK aplikasi (proses manual user tidak disentuh).
 
         Mengembalikan True bila proses aplikasi berhasil diluncurkan.
@@ -1832,7 +1959,8 @@ class App:
             self.ui_q.put(("phone_status", "err",
                            f"HP sedang dipakai scrcpy lain (PID {running[serial]}) - "
                            "instance aplikasi tetap terpisah"))
-        args = build_scrcpy_args(scr, serial, mode, facing)
+        args = build_scrcpy_args(scr, serial, video, facing, quality, fps,
+                                 video_bitrate, audio_source, audio_bitrate)
         self.ui_q.put(("log", "info",
                        "[hp] memulai scrcpy aplikasi: " + " ".join(args[1:])))
         try:
@@ -1844,6 +1972,9 @@ class App:
             self.ui_q.put(("phone_status", "err", f"Gagal memulai scrcpy: {exc}"))
             self.ui_q.put(("log", "error", f"[hp] Gagal memulai scrcpy aplikasi: {exc}"))
             return False
+        if sys.platform == "win32":
+            threading.Thread(target=self._apply_icon_to_scrcpy_window,
+                             args=(self._phone_proc,), daemon=True).start()
         self.ui_q.put(("phone_status", "ok",
                        "Scrcpy aplikasi jalan - di OBS pilih jendela "
                        "'RTMPGEN Kamera HP' pada Window Capture"))
@@ -1873,6 +2004,37 @@ class App:
         self.ui_q.put(("log", "info",
                        "[hp] Scrcpy aplikasi dihentikan. "
                        "Proses scrcpy lain (manual) tidak disentuh."))
+
+    def _apply_icon_to_scrcpy_window(self, proc, timeout_sec=15):
+        """Thread daemon: cari jendela scrcpy instance aplikasi lalu pasang ikon aplikasi.
+
+        Ikon bawaan jendela scrcpy adalah ikon exe scrcpy; di sini diganti ke
+        ikon aplikasi sendiri lewat WM_SETICON. Best-effort, khusus Windows.
+        """
+        if sys.platform != "win32":
+            return
+        icon = app_icon_path()
+        if not icon:
+            return
+        try:
+            import ctypes
+            user32 = ctypes.windll.user32
+            user32.FindWindowW.restype = ctypes.c_void_p
+            user32.FindWindowW.argtypes = [ctypes.c_wchar_p, ctypes.c_wchar_p]
+        except Exception:
+            return
+        deadline = time.time() + timeout_sec
+        while time.time() < deadline:
+            if proc is not None and proc.poll() is not None:
+                return
+            try:
+                hwnd = user32.FindWindowW(None, "RTMPGEN Kamera HP")
+            except Exception:
+                return
+            if hwnd:
+                _set_window_title_icon(hwnd, icon)
+                return
+            time.sleep(0.1)
 
     def _save_ai_server(self):
         """Simpan Server AI (URL 9router + key + model Agent) ke ai_server.json."""
@@ -2566,6 +2728,7 @@ class RtmpMenu(tk.Toplevel):
         self.minsize(560, 580)
         self.configure(bg=BG)
         set_dark_titlebar(self)
+        apply_app_icon(self)
         self.q = queue.Queue()
         self.cfg = dict(RTMP_DEFAULT_CFG)
         self.cookie_files = []
@@ -3138,17 +3301,24 @@ class PhoneMediaWindow(tk.Toplevel):
         self.app = app
         self.title("Kamera/Mic HP via ADB (OBS)")
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        w, h = min(640, sw - 50), min(600, sh - 90)
+        w, h = min(640, sw - 50), min(680, sh - 90)
         self.geometry(f"{w}x{h}+{(sw - w) // 2}+{max(12, (sh - h) // 2)}")
-        self.minsize(540, 480)
+        self.minsize(540, 560)
         self.configure(bg=BG)
         set_dark_titlebar(self)
+        apply_app_icon(self)
         self._downloading = False
         self._device_serials = []
         self._device_states = []
 
-        self.mode_var = tk.StringVar(value="Kamera + Mic")
-        self.facing_var = tk.StringVar(value="Belakang")
+        saved = load_phone_settings()
+        self.video_var = tk.StringVar(value=saved["video"])
+        self.facing_var = tk.StringVar(value=saved["facing"])
+        self.quality_var = tk.StringVar(value=saved["quality"])
+        self.fps_var = tk.StringVar(value=saved["fps"])
+        self.vbitrate_var = tk.StringVar(value=saved["video_bitrate"])
+        self.audio_source_var = tk.StringVar(value=saved["audio_source"])
+        self.abitrate_var = tk.StringVar(value=saved["audio_bitrate"])
         self.device_var = tk.StringVar(value="")
         self.status_var = tk.StringVar(value="")
 
@@ -3169,27 +3339,39 @@ class PhoneMediaWindow(tk.Toplevel):
             tk.Label(body, text=text, bg=CARD, fg=MUTED, font=("Segoe UI", 8),
                      anchor="w").grid(row=row, column=0, sticky="w", padx=(0, 8), pady=2)
 
-        lbl(0, "Mode")
-        ttk.Combobox(body, state="readonly", textvariable=self.mode_var,
-                     values=["Kamera + Mic", "Kamera saja", "Mic saja"]).grid(
-                         row=0, column=1, sticky="ew", pady=2)
+        def combo(row, var, values):
+            ttk.Combobox(body, state="readonly", textvariable=var,
+                         values=values).grid(row=row, column=1, sticky="ew", pady=2)
+
+        lbl(0, "Video")
+        combo(0, self.video_var, ["Kamera", "Tanpa video (mic saja)"])
         lbl(1, "Kamera")
-        ttk.Combobox(body, state="readonly", textvariable=self.facing_var,
-                     values=["Belakang", "Depan"]).grid(row=1, column=1, sticky="ew", pady=2)
-        lbl(2, "Perangkat")
+        combo(1, self.facing_var, ["Belakang", "Depan"])
+        lbl(2, "Kualitas")
+        combo(2, self.quality_var, ["Otomatis", "480p", "720p", "1080p"])
+        lbl(3, "FPS kamera")
+        combo(3, self.fps_var, ["Otomatis", "30", "60"])
+        lbl(4, "Bitrate video")
+        combo(4, self.vbitrate_var, ["4M", "8M", "16M"])
+        lbl(5, "Sumber audio")
+        combo(5, self.audio_source_var, ["Mic HP", "Suara HP", "Tanpa suara"])
+        lbl(6, "Bitrate audio")
+        combo(6, self.abitrate_var, ["64K", "128K", "192K"])
+        lbl(7, "Perangkat")
         self.device_box = ttk.Combobox(body, state="readonly", textvariable=self.device_var,
                                        values=[])
-        self.device_box.grid(row=2, column=1, sticky="ew", pady=2)
+        self.device_box.grid(row=7, column=1, sticky="ew", pady=2)
         ttk.Button(body, text="Refresh", style="Small.TButton",
-                   command=self._refresh_devices).grid(row=2, column=2, padx=(6, 0), pady=2)
+                   command=self._refresh_devices).grid(row=7, column=2, padx=(6, 0), pady=2)
 
         tk.Label(frm,
                  text="Cara pakai: 1) Aktifkan USB/WiFi debugging di HP (USB disarankan). "
                       "2) Hubungkan HP, klik Refresh, pilih perangkat. "
-                      "3) Klik Mulai. Di OBS tambahkan Window Capture lalu pilih jendela "
-                      "'RTMPGEN Kamera HP'. Untuk suara mic HP, pilih mode Mic/Kamera+Mic "
-                      "lalu tangkap audio scrcpy di OBS (Application Audio Capture: scrcpy, "
-                      "atau mic menghadapi PC). Stop di panel ini hanya mematikan instance "
+                      "3) Atur Video, Kualitas/FPS/bitrate, dan Sumber audio di atas, "
+                      "lalu klik Mulai. Di OBS tambahkan Window Capture lalu pilih jendela "
+                      "'RTMPGEN Kamera HP'. Untuk suara mic HP tangkap audio instance ini "
+                      "di OBS (Application Audio Capture: scrcpy). "
+                      "Stop di panel ini hanya mematikan instance "
                       "aplikasi; scrcpy manual lain tidak disentuh.",
                  bg=BG, fg=MUTED, font=("Segoe UI", 8), anchor="w", justify="left",
                  wraplength=600).pack(fill="x", pady=(0, 6))
@@ -3270,12 +3452,27 @@ class PhoneMediaWindow(tk.Toplevel):
             pass
 
     # ---------- aksi ----------
+    def _current_settings(self):
+        return {"video": self.video_var.get(), "facing": self.facing_var.get(),
+                "quality": self.quality_var.get(), "fps": self.fps_var.get(),
+                "video_bitrate": self.vbitrate_var.get(),
+                "audio_source": self.audio_source_var.get(),
+                "audio_bitrate": self.abitrate_var.get()}
+
     def _start_phone(self):
         serial = self._selected_serial()
         if not serial:
             self.status_var.set("Pilih perangkat yang sudah terotorisasi (Refresh dulu)")
             return
-        self.app.start_phone_media(serial, self.mode_var.get(), self.facing_var.get())
+        settings = self._current_settings()
+        try:
+            save_phone_settings(settings)
+        except Exception:
+            pass
+        video = "Tanpa video" if settings["video"].startswith("Tanpa") else "Kamera"
+        self.app.start_phone_media(
+            serial, video, settings["facing"], settings["quality"], settings["fps"],
+            settings["video_bitrate"], settings["audio_source"], settings["audio_bitrate"])
         self._sync_buttons()
 
     def _stop_phone(self):
