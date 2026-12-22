@@ -2335,12 +2335,48 @@ class App:
         except Exception:
             return ""
 
+    def _log_resume(self, message):
+        """Catat hasil cek resume ke LOG panel dan rtmp-pc\\resume.log (diagnosa)."""
+        try:
+            with open(rtmp_file("resume.log"), "a", encoding="utf-8") as fh:
+                fh.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+        except Exception:
+            pass
+        self.ui_q.put(("log", "info" if "gagal" not in message else "error",
+                       "[resume] " + message))
+
     def _resume_after_startup(self):
-        """Dibuka saat live berjalan: cukup pantau, key lama tetap dipakai."""
-        if not self.user_var.get().strip():
+        """Dibuka saat live berjalan: cukup pantau, key lama tetap dipakai.
+
+        Hasil pengecekan dicatat ke rtmp-pc\\resume.log supaya kegagalan
+        terlihat (mis. websockets tidak termuat atau OBS tidak terbaca).
+        """
+        user = ""
+        streaming = False
+        for attempt in range(3):
+            try:
+                user = self.user_var.get().strip()
+            except Exception as exc:
+                self._log_resume(f"gagal membaca username: {type(exc).__name__}: {exc}")
+                return
+            try:
+                res = obs_ws_call([("GetStreamStatus", None)], timeout=6)[0]
+                streaming = bool((res.get("responseData") or {}).get("outputActive"))
+            except Exception as exc:
+                self._log_resume(f"cek OBS gagal (attempt {attempt + 1}): "
+                                 f"{type(exc).__name__}: {exc}")
+                streaming = False
+            if streaming:
+                break
+            time.sleep(2)
+        if not streaming:
+            self._log_resume("OBS tidak sedang streaming - tidak ada live yang dilanjutkan.")
             return
-        if not self._detect_streaming():
+        if not user:
+            self._log_resume("Live berjalan, tapi username TikTok kosong - isi username lalu "
+                             "tekan LIVE untuk lanjut pantau.")
             return
+        self._log_resume("Live berjalan - melanjutkan pantau dengan key lama.")
         self.ui_q.put(("rtmp_resume", self.load_last_stream_url(),
                        "Live sedang berjalan - melanjutkan pantau dengan key lama "
                        "(tidak generate key baru)."))

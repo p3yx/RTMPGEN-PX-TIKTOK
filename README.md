@@ -33,7 +33,8 @@ tidak perlu STB.
   pada Window Capture di OBS (Normal/Cerah/Sangat cerah) supaya gambar lebih cerah.
 - **Buka saat sudah live** — bila OBS sedang streaming, aplikasi otomatis melanjutkan
   pantau komentar dengan key lama; tombol LIVE tidak membuat key baru. End Live tetap
-  menutup room.
+  menutup room. Hasil pengecekan dicatat di `rtmp-pc\resume.log` (berguna bila resume
+  tidak terjadi: mis. OBS tidak terbaca atau username kosong).
   Tanpa scrcpy/ADB terpasang pun aplikasi tetap berjalan normal (TTS/RTMP/AI) —
   panel Kamera HP tinggal klik Unduh Tools untuk memasang salinan aplikasi sendiri.
   Jendela instance aplikasi berjudul `RTMPGEN Kamera HP` untuk dipilih di OBS
