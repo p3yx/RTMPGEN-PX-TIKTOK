@@ -5,4 +5,3 @@ yt-dlp==2026.12.12
 websockets==17.4
 # Build EXE saja (tidak dibutuhkan untuk menjalankan dari source):
 PyInstaller==6.22.3
-Pillow==13.0.0

@@ -13,56 +13,10 @@ tidak perlu STB.
   Server, Stream Key dikosongkan), lalu pantauan komentar mulai bila belum jalan.
   Tekan ■ End Live: pantauan/TTS dan RTMP berhenti semua — unpublish RTMP secara rapi
   (ffmpeg 2 detik), tutup room lewat API, arsipkan `last_stream.json` lama.
-- **Kamera/Mic HP via ADB** — tombol **Kamera HP** membuka panel setup langsung di aplikasi:
-  unduh ADB+scrcpy resmi ke folder `rtmp-pc\tools` (instance aplikasi sendiri), pilih
-  perangkat ADB (USB/WiFi debugging), atur Video/Kamera/ID kamera/Kualitas
-  (480p/720p/1080p/Otomatis)/FPS/bitrate video/zoom/senter/mode cepat/rasio +
-  Sumber audio (Mic HP, Mic + Kurangi Noise berbasis voice-communication Android,
-  Mic Voice Recognition, Mic Camcorder, Suara HP, Tanpa suara), codec/bitrate/buffer
-  audio, dan putar-tidak audio di PC (semua tersimpan otomatis), lalu Mulai/Stop.
-  Field IP:Port HP + tombol Hubungkan/Cari Otomatis menemukan endpoint WiFi-ADB
-  terbaru via mDNS (port berubah tiap restart HP/wireless dimatikan) dan menyimpannya;
-  tombol Refresh juga auto-connect ke endpoint terbaru.
-  Area setting panel bisa discroll (mouse wheel/scrollbar) dan tombol
-  Mulai/Stop/Unduh/Tutup selalu terlihat di bawah.
-  AWB/fokus/exposure tetap otomatis dari Android karena scrcpy tidak membuka kontrol
-  manualnya; tombol Daftar menampilkan kamera & ukuran valid dari HP ke LOG.
-  HP dijaga tetap bangun selama kamera jalan (`--stay-awake`, layar HP mati tidak
-  menghentikan kamera); bila patah-patah, pakai USB atau turunkan Kualitas/bitrate
-  video. Dropdown **Cerah** di jendela kamera memasang filter color correction
-  pada Window Capture di OBS (Normal/Cerah/Sangat cerah) supaya gambar lebih cerah.
 - **Buka saat sudah live** — bila OBS sedang streaming, aplikasi otomatis melanjutkan
   pantau komentar dengan key lama; tombol LIVE tidak membuat key baru. End Live tetap
   menutup room. Hasil pengecekan dicatat di `rtmp-pc\resume.log` (berguna bila resume
   tidak terjadi: mis. OBS tidak terbaca atau username kosong).
-  Tanpa scrcpy/ADB terpasang pun aplikasi tetap berjalan normal (TTS/RTMP/AI) —
-  panel Kamera HP tinggal klik Unduh Tools untuk memasang salinan aplikasi sendiri.
-  Jendela instance aplikasi berjudul `RTMPGEN Kamera HP` untuk dipilih di OBS
-  Window Capture. Stop hanya mematikan proses milik aplikasi — scrcpy lain yang sedang
-  jalan tidak disentuh. Proses scrcpy anak terikat job object Windows (kill-on-close)
-  sehingga ikut mati saat aplikasi ditutup, termasuk bila ditutup paksa; scrcpy yatim
-  dari instance lama dibersihkan otomatis saat aplikasi dibuka.
-  Output scrcpy direkam ke `rtmp-pc\scrcpy-app-*.log` dan
-  kegagalan awal dilaporkan ke LOG; khusus "Camera configuration error", video
-  otomatis dicoba ulang tanpa mode kecepatan tinggi. Video tampil di jendela
-  preview khusus aplikasi (bukan jendela scrcpy lepas) dengan toolbar sendiri:
-  Ganti Kamera, Cermin, Mute Mic, Zoom ±, Senter, Snapshot, Layar Penuh, Stop.
-  Proses scrcpy diluncurkan tersembunyi (tanpa console) dan hanya muncul setelah
-  dibenamkan ke jendela aplikasi; menutup jendela kamera ikut menghentikan kamera/mic.
-  Agar capture OBS bersih (tanpa tombol), tekan **Sembunyikan Toolbar** / F9 /
-  klik dua kali video — tersimpan otomatis; F9 menampilkan toolbar lagi.
-  Tombol **Filter Mic OBS** memasang rantai filter bersih suara di OBS lewat
-  obs-websocket: Noise Suppress (RNNoise) → Noise Gate → Compressor (4:1, -20 dB)
-  → Limiter, pada source mic HP. Suara luar tertahan di gate, level dirapikan
-  kompresor; atur volume akhir di mixer OBS dan pakai headset.
-  Dropdown **Sensitivitas mic** menyesuaikan ambang gate + gain: `Normal`,
-  `Sensitif (jauh)` (bicara dari jarak jauh tetap terbaca), `Bersih maksimal (dekat)`.
-  **Gain mic** (0/+6/+12/+18 dB) untuk suara bicara yang pelan dan **EQ anti-rumble**
-  (potong gemuruh angin + hiss). Buffer audio "Otomatis" kini 100 ms agar suara tidak
-  pecah/statis seperti radio tanpa sinyal.
-  Satu proses scrcpy saja untuk video+audio — pisahkan di OBS lewat Window Capture
-  (gambar) + Application Audio Capture (mic); dua proses pada HP yang sama bentrok
-  di server scrcpy dan membuat jendela dobel.
 - **Login TikTok** — tombol login membuka browser Edge/Chrome ke halaman login TikTok
   dengan profil khusus. Setelah login berhasil (termasuk 2FA bila diminta), cookies
   ditangkap otomatis lewat CDP dan disimpan ke `rtmp-pc\cookies.txt`. Tidak perlu
@@ -152,7 +106,7 @@ Prioritas Server AI saat aplikasi dibuka: `ai_server.json` > env > config OpenCo
 
 | File | Fungsi |
 | --- | --- |
-| `peyx-tts-popup.py` | aplikasi utama (GUI, antrean TTS, toggle LIVE/End Live, Menu RTMP, Login TikTok, Kamera HP ADB, Server AI) |
+| `peyx-tts-popup.py` | aplikasi utama (GUI, antrean TTS, toggle LIVE/End Live, Menu RTMP, Login TikTok, Server AI) |
 | `tiktok-comment-tts.py` | inti TTS: persona, sapaan, antrean suara, pembersihan teks |
 | `generate_rtmp.py` | generator RTMP headless (tanpa dependensi pihak ketiga): create room, end room, renew cookies |
 | `build.bat` | build EXE satu file dengan PyInstaller |
