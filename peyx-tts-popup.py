@@ -383,9 +383,7 @@ def build_scrcpy_args(scrcpy, serial, video, facing, quality="720p", fps="30",
                 args.append(f"--video-bit-rate={video_bitrate}")
             elif "-b" in help_text:
                 args += ["-b", video_bitrate]
-        # Buffer kecil meredam jitter WiFi/USB supaya gambar tidak patah-patah.
-        if "--video-buffer" in help_text:
-            args.append("--video-buffer=50")
+
     elif "--no-video" in help_text:
         args.append("--no-video")
     if audio_source == "Tanpa suara":
@@ -769,6 +767,66 @@ def setup_obs_mic_filters(source_name=None, sensitivity="Normal", use_gate=True,
                  f"EQ anti-rumble {'aktif' if use_eq else 'nonaktif'}. "
                  "Atur volume di mixer OBS, dan pakai headset agar tidak feedback.")
     return lines
+
+
+CAMERA_COLOR_FILTER = "RTMPGEN Kamera Cerah"
+# Koreksi warna di OBS untuk menaikkan kecerahan seperti tampilan browser/Ninja.
+CAMERA_COLOR_SETTINGS = {"brightness": 0.06, "contrast": 1.05, "gamma": 0.20,
+                         "saturation": 1.08, "hue_shift": 0.0, "opacity": 1.0,
+                         "color_multiply": 0xFFFFFFFF, "color_add": 0}
+
+
+def _obs_pick_camera_source(inputs, settings_map):
+    """Pilih Window Capture yang menangkap jendela RTMPGEN Kamera HP."""
+    for item in inputs or []:
+        if item.get("inputKind") != "window_capture":
+            continue
+        raw = json.dumps(settings_map.get(item.get("inputName"), {})).lower()
+        if "rtmpgen" in raw:
+            return item["inputName"]
+    return None
+
+
+def setup_obs_camera_filter(source_name=None):
+    """Pasang/perbarui filter koreksi warna (lebih cerah) pada Window Capture kamera.
+
+    Mengembalikan daftar baris log untuk panel LOG aplikasi.
+    """
+    inputs = (obs_ws_call([("GetInputList", None)])[0].get("responseData") or {}).get("inputs") or []
+    source = source_name
+    if not source:
+        windows = [i for i in inputs if i.get("inputKind") == "window_capture"]
+        settings_map = {}
+        if windows:
+            results = obs_ws_call([("GetInputSettings", {"inputName": i["inputName"]})
+                                   for i in windows])
+            for item, res in zip(windows, results):
+                settings_map[item["inputName"]] = (
+                    (res.get("responseData") or {}).get("inputSettings") or {})
+        source = _obs_pick_camera_source(inputs, settings_map)
+    if not source:
+        raise RuntimeError("Window Capture 'RTMPGEN Kamera HP' belum ada di OBS - "
+                           "tambahkan source itu dulu")
+    existing = obs_ws_call([("GetSourceFilterList", {"sourceName": source})])[0]
+    names = {f.get("filterName") for f in
+             ((existing.get("responseData") or {}).get("filters") or [])}
+    if CAMERA_COLOR_FILTER in names:
+        request = ("SetSourceFilterSettings",
+                   {"sourceName": source, "filterName": CAMERA_COLOR_FILTER,
+                    "filterSettings": CAMERA_COLOR_SETTINGS})
+        action = "diperbarui"
+    else:
+        request = ("CreateSourceFilter",
+                   {"sourceName": source, "filterName": CAMERA_COLOR_FILTER,
+                    "filterKind": "color_filter_v2",
+                    "filterSettings": CAMERA_COLOR_SETTINGS})
+        action = "ditambahkan"
+    result = obs_ws_call([request])[0]
+    ok = (result.get("requestStatus") or {}).get("result")
+    return [f"[obs] filter kamera '{CAMERA_COLOR_FILTER}' pada '{source}': {action} "
+            f"{'OK' if ok else 'GAGAL'}",
+            "[obs] Kecerahan/contrast/gamma saturasi sedikit dinaikkan. "
+            "Atur lebih jauh di OBS: klik kanan source -> Filters."]
 
 
 def _download_file(url, dest, timeout=180):
@@ -2738,6 +2796,20 @@ class App:
             self._phone_mic_muted = not self._phone_mic_muted
         return self._phone_mic_muted
 
+    def setup_obs_camera_brightness(self):
+        """Thread: pasang filter koreksi warna (cerah) pada Window Capture kamera di OBS."""
+        threading.Thread(target=self._obs_camera_worker, daemon=True).start()
+
+    def _obs_camera_worker(self):
+        try:
+            lines = setup_obs_camera_filter()
+            for line in lines:
+                self.ui_q.put(("log", "say" if line.endswith("OK") else "info", line))
+            self.ui_q.put(("phone_status", "ok", "Filter kamera OBS (cerah) siap"))
+        except Exception as exc:
+            self.ui_q.put(("log", "error", f"[obs] filter kamera gagal: {exc}"))
+            self.ui_q.put(("phone_status", "err", "Filter kamera OBS gagal - lihat LOG"))
+
     def setup_obs_mic_filters(self, sensitivity="Normal", use_gate=True,
                               gain_db=0.0, use_eq=True):
         """Thread: pasang rantai filter mic OBS untuk suara jernih tanpa suara luar."""
@@ -4555,6 +4627,9 @@ class PhonePreviewWindow(tk.Toplevel):
                    command=lambda: self._step_zoom(1)).pack(side="left")
         ttk.Button(bar2, text="Layar Penuh", style="Small.TButton",
                    command=self._toggle_fullscreen).pack(side="left", padx=(12, 0))
+        ttk.Button(bar2, text="Cerah OBS", style="Small.TButton",
+                   command=lambda: self.app.setup_obs_camera_brightness()).pack(
+                       side="left", padx=(12, 0))
         self.toolbar_btn = ttk.Button(bar2, text="Sembunyikan Toolbar",
                                       style="Small.TButton",
                                       command=self._toggle_toolbar)
