@@ -10,6 +10,7 @@ Build EXE: lihat README-popup.md.
 """
 import asyncio
 import base64
+import hashlib
 import importlib.util
 import json
 import logging
@@ -562,6 +563,127 @@ def find_window_for_pid(pid, title=None):
         return found[0] if found else 0
     except Exception:
         return 0
+
+
+OBS_WS_PORT = 4455
+# Rantai filter mic OBS untuk suara jernih tanpa suara luar:
+# buang noise -> tutup saat diam (gate) -> ratakan level (compressor) -> pengaman (limiter).
+MIC_FILTER_CHAIN = [
+    ("RTMPGEN Noise Suppress", "noise_suppress_filter_v2", {"method": "rnnoise"}),
+    ("RTMPGEN Noise Gate", "noise_gate_filter",
+     {"close_threshold": -45.0, "open_threshold": -35.0, "attack_time": 10,
+      "hold_time": 200, "release_time": 150}),
+    ("RTMPGEN Compressor", "compressor_filter",
+     {"ratio": 4.0, "threshold": -20.0, "attack_time": 6, "release_time": 60,
+      "output_gain": 5.0, "sidechain_source": "none"}),
+    ("RTMPGEN Limiter", "limiter_filter", {"threshold": -3.0, "release_time": 60}),
+]
+
+
+def obs_ws_password():
+    """Kata sandi obs-websocket dari konfigurasi OBS (kosong bila tidak diset)."""
+    try:
+        path = os.path.join(os.environ.get("APPDATA", ""), "obs-studio",
+                            "plugin_config", "obs-websocket", "config.json")
+        with open(path, encoding="utf-8") as fh:
+            return str(json.load(fh).get("server_password") or "")
+    except Exception:
+        return ""
+
+
+def obs_ws_call(requests, timeout=20):
+    """Kirim request obs-websocket v5 dari PC: [(tipe, data|None), ...].
+
+    Mengembalikan list respons (`d` dari pesan op 7) berurutan.
+    """
+    from websockets.sync.client import connect
+    password = obs_ws_password()
+    results = []
+    with connect(f"ws://127.0.0.1:{OBS_WS_PORT}", open_timeout=timeout,
+                 max_size=None) as ws:
+        hello = json.loads(ws.recv())
+        data = hello.get("d") or {}
+        ident = {"op": 1, "d": {"rpcVersion": 1, "eventSubscriptions": 0}}
+        auth = data.get("authentication")
+        if auth:
+            secret = base64.b64encode(
+                hashlib.sha256((password + auth["salt"]).encode()).digest()).decode()
+            ident["d"]["authentication"] = base64.b64encode(
+                hashlib.sha256((secret + auth["challenge"]).encode()).digest()).decode()
+        ws.send(json.dumps(ident))
+        json.loads(ws.recv())  # Identified (op 2)
+        for index, req in enumerate(requests):
+            req_type, req_data = req[0], (req[1] if len(req) > 1 else None)
+            request_id = str(index + 1)
+            msg = {"op": 6, "d": {"requestType": req_type, "requestId": request_id}}
+            if req_data is not None:
+                msg["d"]["requestData"] = req_data
+            ws.send(json.dumps(msg))
+            while True:
+                answer = json.loads(ws.recv())
+                if (answer.get("op") == 7
+                        and (answer.get("d") or {}).get("requestId") == request_id):
+                    results.append(answer["d"])
+                    break
+    return results
+
+
+def _obs_pick_audio_source(inputs):
+    """Pilih source audio mic HP: utamakan nama 'Mic HP', lalu RTMPGEN/scrcpy.
+
+    game/window/browser capture juga punya bit audio, jadi tidak dipilih
+    sebagai mic kecuali sudah bernama jelas.
+    """
+    audio = [i for i in inputs or [] if int(i.get("inputKindCaps") or 0) & 2]
+    for needle in ("mic hp", "rtmpgen", "scrcpy"):
+        for item in audio:
+            if needle in str(item.get("inputName", "")).lower():
+                return item["inputName"]
+    capture = [i for i in audio
+               if not any(word in str(i.get("inputKind", "")).lower()
+                          for word in ("game", "window", "browser", "monitor"))]
+    for item in capture:
+        if item.get("inputKind") == "wasapi_process_output_capture":
+            return item["inputName"]
+    return capture[0]["inputName"] if capture else None
+
+
+def setup_obs_mic_filters(source_name=None):
+    """Pasang/perbarui rantai filter mic di OBS lewat obs-websocket.
+
+    Mengembalikan daftar baris log untuk panel LOG aplikasi.
+    """
+    answer = obs_ws_call([("GetInputList", None)])[0]
+    if not (answer.get("requestStatus") or {}).get("result"):
+        raise RuntimeError("OBS menolak GetInputList")
+    inputs = (answer.get("responseData") or {}).get("inputs") or []
+    source = source_name or _obs_pick_audio_source(inputs)
+    if not source:
+        raise RuntimeError("tidak ada sumber audio di OBS - tambahkan Application "
+                           "Audio Capture 'Mic HP' dulu")
+    existing = obs_ws_call([("GetSourceFilterList", {"sourceName": source})])[0]
+    names = {f.get("filterName") for f in
+             ((existing.get("responseData") or {}).get("filters") or [])}
+    requests, planned = [], []
+    for name, kind, settings in MIC_FILTER_CHAIN:
+        if name in names:
+            requests.append(("SetSourceFilterSettings",
+                             {"sourceName": source, "filterName": name,
+                              "filterSettings": settings}))
+            planned.append((name, "diperbarui"))
+        else:
+            requests.append(("CreateSourceFilter",
+                             {"sourceName": source, "filterName": name,
+                              "filterKind": kind, "filterSettings": settings}))
+            planned.append((name, "ditambahkan"))
+    results = obs_ws_call(requests)
+    lines = [f"[obs] filter mic pada source '{source}':"]
+    for (name, action), res in zip(planned, results):
+        ok = (res.get("requestStatus") or {}).get("result")
+        lines.append(f"[obs]   {name}: {action} {'OK' if ok else 'GAGAL'}")
+    lines.append("[obs] Urutan filter: Noise Suppress -> Noise Gate -> Compressor -> Limiter. "
+                 "Atur volume di mixer OBS, dan pakai headset agar tidak feedback.")
+    return lines
 
 
 def _download_file(url, dest, timeout=180):
@@ -2531,6 +2653,21 @@ class App:
             self._phone_mic_muted = not self._phone_mic_muted
         return self._phone_mic_muted
 
+    def setup_obs_mic_filters(self):
+        """Thread: pasang rantai filter mic OBS untuk suara jernih tanpa suara luar."""
+        threading.Thread(target=self._obs_filters_worker, daemon=True).start()
+
+    def _obs_filters_worker(self):
+        try:
+            lines = setup_obs_mic_filters()
+            for line in lines:
+                self.ui_q.put(("log", "say" if line.endswith("OK") else "info", line))
+            self.ui_q.put(("phone_status", "ok",
+                           "Filter mic OBS siap (Noise Suppress > Gate > Compressor > Limiter)"))
+        except Exception as exc:
+            self.ui_q.put(("log", "error", f"[obs] setup filter mic gagal: {exc}"))
+            self.ui_q.put(("phone_status", "err", "Filter mic OBS gagal - lihat LOG"))
+
     def _save_ai_server(self):
         """Simpan Server AI (URL 9router + key + model Agent) ke ai_server.json."""
         base = self.ai_base_var.get().strip()
@@ -3960,6 +4097,9 @@ class PhoneMediaWindow(tk.Toplevel):
         self.dl_btn = ttk.Button(btns, text="Unduh Tools", style="Small.TButton",
                                  command=self._download_tools)
         self.dl_btn.pack(side="left", padx=(6, 0))
+        self.obs_filter_btn = ttk.Button(btns, text="Filter Mic OBS", style="Small.TButton",
+                                         command=self._setup_obs_filters)
+        self.obs_filter_btn.pack(side="left", padx=(6, 0))
         ttk.Button(btns, text="Tutup", style="Small.TButton",
                    command=self._close).pack(side="right")
 
@@ -4202,6 +4342,11 @@ class PhoneMediaWindow(tk.Toplevel):
     def _stop_phone(self):
         self.app.stop_phone_media()
         self._sync_buttons()
+
+    def _setup_obs_filters(self):
+        """Pasang filter mic OBS (Noise Suppress/Gate/Compressor/Limiter)."""
+        self.status_var.set("memasang filter mic di OBS ...")
+        self.app.setup_obs_mic_filters()
 
     def _download_tools(self):
         if self._downloading:

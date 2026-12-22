@@ -40,6 +40,10 @@ tidak perlu STB.
   dibenamkan ke jendela aplikasi; menutup jendela kamera ikut menghentikan kamera/mic.
   Agar capture OBS bersih (tanpa tombol), tekan **Sembunyikan Toolbar** / F9 /
   klik dua kali video — tersimpan otomatis; F9 menampilkan toolbar lagi.
+  Tombol **Filter Mic OBS** memasang rantai filter bersih suara di OBS lewat
+  obs-websocket: Noise Suppress (RNNoise) → Noise Gate → Compressor (4:1, -20 dB)
+  → Limiter, pada source mic HP. Suara luar tertahan di gate, level dirapikan
+  kompresor; atur volume akhir di mixer OBS dan pakai headset.
   Satu proses scrcpy saja untuk video+audio — pisahkan di OBS lewat Window Capture
   (gambar) + Application Audio Capture (mic); dua proses pada HP yang sama bentrok
   di server scrcpy dan membuat jendela dobel.
